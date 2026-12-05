@@ -21,7 +21,161 @@ public sealed partial class DownloadService
     private sealed record ResumeMetadata(string RequestUrl, string ResponseUrl, string EntityTag, long? TotalBytes);
     private sealed record MediaWriteOutcome(long BytesReceived, long? TotalBytes, ResumeMetadata? ActiveResume);
 
+    public sealed record PersistedDownloadProgress(
+        long BytesReceived,
+        long? TotalBytes,
+        double? Percentage,
+        bool IsHls = false,
+        int CompletedSegments = 0,
+        int TotalSegments = 0);
+
     internal static string GetResumeMetadataPath(string temporaryPath) => temporaryPath + ".resume.tmp";
+
+    /// <summary>
+    /// 归一化用于断点续传身份比对的媒体 URL：忽略易变的查询签名参数（token/expires/secure 等）
+    /// 与同域 CDN 边缘节点编号（如 vdownload-3.hembed.com 与 vdownload-8.hembed.com），
+    /// 同时保留协议、端口、主域名与精确文件路径；真正的内容一致性仍由强 ETag / If-Range / 总字节数把关。
+    /// </summary>
+    internal static string NormalizeResumeUrlKey(Uri uri)
+    {
+        var host = NormalizeEdgeHost(uri.Host);
+        var port = uri.IsDefaultPort ? string.Empty : $":{uri.Port}";
+        return $"{uri.Scheme.ToLowerInvariant()}://{host}{port}{uri.AbsolutePath}";
+    }
+
+    internal static bool IsSameResumeResource(string? storedUrl, Uri currentUri) =>
+        !string.IsNullOrWhiteSpace(storedUrl) &&
+        Uri.TryCreate(storedUrl, UriKind.Absolute, out var storedUri) &&
+        string.Equals(NormalizeResumeUrlKey(storedUri), NormalizeResumeUrlKey(currentUri), StringComparison.Ordinal);
+
+    private static string NormalizeEdgeHost(string host)
+    {
+        var normalized = host.Trim().TrimEnd('.').ToLowerInvariant();
+        var firstDot = normalized.IndexOf('.');
+        if (firstDot <= 0)
+        {
+            return normalized;
+        }
+
+        var rest = normalized[(firstDot + 1)..];
+        if (!rest.Contains('.'))
+        {
+            return normalized;
+        }
+
+        var prefix = normalized[..firstDot];
+        var end = prefix.Length;
+        while (end > 0 && char.IsAsciiDigit(prefix[end - 1]))
+        {
+            end--;
+        }
+        if (end < prefix.Length && end > 0 && prefix[end - 1] == '-')
+        {
+            end--;
+        }
+        if (end <= 0)
+        {
+            return normalized;
+        }
+
+        return string.Concat(prefix.AsSpan(0, end), ".", rest);
+    }
+
+    private static bool IsReparsePointPath(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+        {
+            return false;
+        }
+
+        return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+    }
+
+    /// <summary>读取目标路径已落盘的可续传进度（供重启恢复或暂停展示使用）。</summary>
+    public static PersistedDownloadProgress? TryReadResumeProgress(string? targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            var tmpPath = targetPath + ".tmp";
+            var metadataPath = GetResumeMetadataPath(tmpPath);
+            if (File.Exists(tmpPath) && File.Exists(metadataPath) &&
+                !IsReparsePointPath(tmpPath) && !IsReparsePointPath(metadataPath))
+            {
+                var existingBytes = new FileInfo(tmpPath).Length;
+                if (existingBytes > 0)
+                {
+                    var metadata = JsonSerializer.Deserialize<ResumeMetadata>(File.ReadAllText(metadataPath));
+                    if (metadata is not null &&
+                        (metadata.TotalBytes is null || (metadata.TotalBytes > 0 && existingBytes <= metadata.TotalBytes)) &&
+                        EntityTagHeaderValue.TryParse(metadata.EntityTag, out var tag) && IsStrongEntityTag(tag))
+                    {
+                        var percentage = metadata.TotalBytes is long total && total > 0
+                            ? Math.Clamp(existingBytes * 100d / total, 0d, 100d)
+                            : (double?)null;
+                        return new PersistedDownloadProgress(existingBytes, metadata.TotalBytes, percentage);
+                    }
+                }
+            }
+
+            var workDirectory = targetPath + ".hls";
+            if (Directory.Exists(workDirectory) && !IsReparsePointPath(workDirectory))
+            {
+                var hlsMetaPath = Path.Combine(workDirectory, HlsResumeMetadataFileName);
+                HlsResumeMetadata? hlsMeta = null;
+                if (File.Exists(hlsMetaPath) && !IsReparsePointPath(hlsMetaPath))
+                {
+                    try
+                    {
+                        hlsMeta = JsonSerializer.Deserialize<HlsResumeMetadata>(File.ReadAllText(hlsMetaPath));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                    {
+                        hlsMeta = null;
+                    }
+                }
+
+                var searchPattern = hlsMeta is not null && !string.IsNullOrWhiteSpace(hlsMeta.Fingerprint)
+                    ? $"segment_{hlsMeta.Fingerprint}_*.bin"
+                    : "segment_*.bin";
+                var completedSegments = 0;
+                var cachedBytes = 0L;
+                foreach (var segmentFile in Directory.EnumerateFiles(workDirectory, searchPattern, SearchOption.TopDirectoryOnly))
+                {
+                    if (IsReparsePointPath(segmentFile))
+                    {
+                        continue;
+                    }
+
+                    var length = new FileInfo(segmentFile).Length;
+                    if (length > 0)
+                    {
+                        completedSegments++;
+                        cachedBytes += length;
+                    }
+                }
+
+                if (cachedBytes > 0)
+                {
+                    var totalSegments = hlsMeta is not null && hlsMeta.TotalSegments > 0 ? hlsMeta.TotalSegments : 0;
+                    double? percentage = totalSegments > 0
+                        ? Math.Clamp(completedSegments * 100d / totalSegments, 0d, 100d)
+                        : null;
+                    return new PersistedDownloadProgress(cachedBytes, null, percentage, IsHls: true, completedSegments, totalSegments);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException)
+        {
+            AppLogger.Info("download", $"读取本地续传进度失败，忽略: {ex.Message}");
+        }
+
+        return null;
+    }
 
     private async Task DownloadSingleAttemptAsync(
         Uri uri,
@@ -120,7 +274,7 @@ public sealed partial class DownloadService
             if (!File.Exists(path)) return null;
             var metadata = JsonSerializer.Deserialize<ResumeMetadata>(File.ReadAllText(path));
             return metadata is not null &&
-                   string.Equals(metadata.RequestUrl, uri.AbsoluteUri, StringComparison.Ordinal) &&
+                   IsSameResumeResource(metadata.RequestUrl, uri) &&
                    (metadata.TotalBytes is null || existingBytes <= metadata.TotalBytes) &&
                    EntityTagHeaderValue.TryParse(metadata.EntityTag, out var tag) && IsStrongEntityTag(tag)
                 ? metadata
@@ -140,7 +294,7 @@ public sealed partial class DownloadService
         var tag = response.Headers.ETag;
         var range = response.Content.Headers.ContentRange;
         if (!IsStrongEntityTag(tag) || tag!.Tag != resume.EntityTag ||
-            !string.Equals(GetEffectiveRequestUri(response, uri).AbsoluteUri, resume.ResponseUrl, StringComparison.Ordinal) ||
+            !IsSameResumeResource(resume.ResponseUrl, GetEffectiveRequestUri(response, uri)) ||
             range?.To is not long end || range.Length is not long total || end >= total ||
             (resume.TotalBytes is long previousTotal && previousTotal != total))
         {
@@ -223,60 +377,69 @@ public sealed partial class DownloadService
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+            var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using var _input = input.ConfigureAwait(false);
             if (!append)
             {
                 // 先移除旧标识，截断数据后再保存新标识，避免旧字节被当作新资源的断点。
                 TryDelete(metadataPath);
             }
-            await using var output = new FileStream(tmpPath, append ? FileMode.Append : FileMode.Create,
+            using var writeScope = TrackActiveFileWrite();
+            var output = new FileStream(tmpPath, append ? FileMode.Append : FileMode.Create,
                 FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            if (append && output.Length != bytesReceived)
+            try
             {
-                throw new IOException("临时文件长度在续传前发生变化，已拒绝追加数据。");
-            }
-            CheckRemainingDownloadSpace(tmpPath, totalBytes, bytesReceived);
-            if (metadata is not null)
-            {
-                await AtomicFile.WriteAllTextAsync(metadataPath, JsonSerializer.Serialize(metadata));
-            }
-
-            var buffer = new byte[BufferSize];
-            int bytesRead;
-            while ((bytesRead = await ReadWithIdleTimeoutAsync(input, buffer, cancellationToken)) > 0)
-            {
-                if (responseEnd is long limit && bytesRead > limit - bytesReceived)
+                if (append && output.Length != bytesReceived)
                 {
-                    throw new InvalidDataException("响应正文超出服务器声明的媒体范围，已拒绝写入。");
+                    throw new IOException("临时文件长度在续传前发生变化，已拒绝追加数据。");
                 }
-                await output.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
-                bytesReceived += bytesRead;
-                keepPartialFile = true;
-                speedWindow.Add(bytesRead);
-
-                var now = Environment.TickCount64;
-                if (bytesReceived == totalBytes || bytesReceived - lastReportedBytes >= 512 * 1024 || now - lastReportedAt >= 150)
+                CheckRemainingDownloadSpace(tmpPath, totalBytes, bytesReceived);
+                if (metadata is not null)
                 {
-                    ReportProgress(progress, speedWindow, bytesReceived, totalBytes, startedAt);
-                    lastReportedBytes = bytesReceived;
-                    lastReportedAt = now;
+                    await AtomicFile.WriteAllTextAsync(metadataPath, JsonSerializer.Serialize(metadata)).ConfigureAwait(false);
                 }
-            }
 
-            await output.FlushAsync(cancellationToken);
-            var expectedEnd = response.StatusCode == HttpStatusCode.PartialContent && responseEnd is long chunkEnd
-                ? chunkEnd
-                : totalBytes;
-            if (expectedEnd is long expectedLength && bytesReceived != expectedLength)
-            {
-                throw new IOException($"下载流提前结束：收到 {bytesReceived} 字节，预期 {expectedLength} 字节。");
+                var buffer = new byte[BufferSize];
+                int bytesRead;
+                while ((bytesRead = await ReadWithIdleTimeoutAsync(input, buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    if (responseEnd is long limit && bytesRead > limit - bytesReceived)
+                    {
+                        throw new InvalidDataException("响应正文超出服务器声明的媒体范围，已拒绝写入。");
+                    }
+                    await output.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
+                    bytesReceived += bytesRead;
+                    keepPartialFile = true;
+                    speedWindow.Add(bytesRead);
+
+                    var now = Environment.TickCount64;
+                    if (bytesReceived == totalBytes || bytesReceived - lastReportedBytes >= 512 * 1024 || now - lastReportedAt >= 150)
+                    {
+                        ReportProgress(progress, speedWindow, bytesReceived, totalBytes, startedAt);
+                        lastReportedBytes = bytesReceived;
+                        lastReportedAt = now;
+                    }
+                }
+
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                var expectedEnd = response.StatusCode == HttpStatusCode.PartialContent && responseEnd is long chunkEnd
+                    ? chunkEnd
+                    : totalBytes;
+                if (expectedEnd is long expectedLength && bytesReceived != expectedLength)
+                {
+                    throw new IOException($"下载流提前结束：收到 {bytesReceived} 字节，预期 {expectedLength} 字节。");
+                }
+                if (bytesReceived == 0)
+                {
+                    throw new IOException("媒体服务器没有返回可保存的数据。");
+                }
+                ReportProgress(progress, speedWindow, bytesReceived, totalBytes, startedAt);
+                return bytesReceived;
             }
-            if (bytesReceived == 0)
+            finally
             {
-                throw new IOException("媒体服务器没有返回可保存的数据。");
+                await output.DisposeAsync().ConfigureAwait(false);
             }
-            ReportProgress(progress, speedWindow, bytesReceived, totalBytes, startedAt);
-            return bytesReceived;
         }
         catch
         {

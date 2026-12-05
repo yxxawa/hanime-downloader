@@ -103,9 +103,9 @@ public partial class MainWindow
 
             if (queueItem is not null)
             {
-                SetQueueItemVisualState(queueItem, DownloadQueueState.Checking, "检查", "检查链接", showProgress: true, isProgressIndeterminate: true);
+                SetQueueItemVisualState(queueItem, DownloadQueueState.Checking, "检查", "检查链接", showProgress: true, isProgressIndeterminate: true, progressValue: queueItem.ProgressValue);
                 _queueRunCurrentTitle = queueItem.Title;
-                _queueRunCurrentProgress = 0;
+                _queueRunCurrentProgress = queueItem.ProgressValue ?? 0;
                 UpdateQueueRuntimeSummaryUi();
             }
 
@@ -126,8 +126,9 @@ public partial class MainWindow
 
             if (queueItem is not null)
             {
-                SetQueueItemVisualState(queueItem, DownloadQueueState.Downloading, "下载", "准备下载", showProgress: true, progressValue: 0);
-                _queueRunCurrentProgress = 0;
+                var initialProgress = queueItem.ProgressValue ?? DownloadService.TryReadResumeProgress(targetPath)?.Percentage ?? 0;
+                SetQueueItemVisualState(queueItem, DownloadQueueState.Downloading, "下载", "准备下载", showProgress: true, progressValue: initialProgress);
+                _queueRunCurrentProgress = initialProgress;
                 UpdateQueueRuntimeSummaryUi();
             }
 
@@ -220,7 +221,7 @@ public partial class MainWindow
         {
             if (queueItem is not null)
             {
-                SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: queueItem.ProgressValue);
+                SetQueueItemPausedVisualState(queueItem);
                 _queueRunCurrentProgress = queueItem.ProgressValue ?? _queueRunCurrentProgress;
                 UpdateQueueRuntimeSummaryUi();
             }
@@ -245,8 +246,8 @@ public partial class MainWindow
         {
             if (queueItem is not null)
             {
-                SetQueueItemVisualState(queueItem, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true);
-                _queueRunCurrentProgress = 0;
+                SetQueueItemVisualState(queueItem, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true, progressValue: queueItem.ProgressValue);
+                _queueRunCurrentProgress = queueItem.ProgressValue ?? 0;
                 UpdateQueueRuntimeSummaryUi();
             }
             var restored = await EnsureVerifiedSessionAsync("下载过程中检测到 Cloudflare 会话失效，正在自动恢复...", cancellationToken, ex, fallbackRequestUrl: source.Url);
@@ -262,14 +263,14 @@ public partial class MainWindow
             {
                 if (!restored)
                 {
-                    SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                    SetQueueItemPausedVisualState(queueItem, "站点验证未完成");
                     RequestQueuePause();
                 }
                 else
                 {
                     SetQueueItemVisualState(queueItem, DownloadQueueState.Error, "失败", "重新解析视频源失败");
                 }
-                _queueRunCurrentProgress = 0;
+                _queueRunCurrentProgress = queueItem.ProgressValue ?? 0;
                 UpdateQueueRuntimeSummaryUi();
             }
             StatusText.Text = !restored ? "站点验证未完成，已暂停下载队列。" : $"下载失败: {ex.Message}";
@@ -309,7 +310,7 @@ public partial class MainWindow
                         {
                             if (queueItem is not null)
                             {
-                                SetQueueItemVisualState(queueItem, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true);
+                                SetQueueItemVisualState(queueItem, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true, progressValue: queueItem.ProgressValue);
                                 UpdateQueueRuntimeSummaryUi();
                             }
 
@@ -318,7 +319,7 @@ public partial class MainWindow
                             {
                                 if (queueItem is not null)
                                 {
-                                    SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                                    SetQueueItemPausedVisualState(queueItem, "站点验证未完成");
                                     RequestQueuePause();
                                     UpdateQueueRuntimeSummaryUi();
                                 }
@@ -358,7 +359,7 @@ public partial class MainWindow
                 {
                     if (queueItem is not null)
                     {
-                        SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: queueItem.ProgressValue);
+                        SetQueueItemPausedVisualState(queueItem);
                         _queueRunCurrentProgress = queueItem.ProgressValue ?? _queueRunCurrentProgress;
                         UpdateQueueRuntimeSummaryUi();
                     }

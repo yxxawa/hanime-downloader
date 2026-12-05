@@ -332,7 +332,10 @@ public partial class MainWindow
         foreach (var item in failed)
         {
             item.IsDownloading = false;
-            SetQueueItemVisualState(item, DownloadQueueState.Waiting, "等待", "待重新解析");
+            var persisted = DownloadService.TryReadResumeProgress(item.TargetPath);
+            var progress = persisted?.Percentage ?? item.ProgressValue;
+            SetQueueItemVisualState(item, DownloadQueueState.Waiting, "等待", "待重新解析",
+                showProgress: progress.HasValue, progressValue: progress);
             _reResolveItems.Add(item);
         }
         UpdateDownloadQueueControlUi();
@@ -390,6 +393,7 @@ public partial class MainWindow
     private void LoadDownloadQueue()
     {
         _downloadQueue.Clear();
+        _hasPausedQueue = false;
         if (!File.Exists(DownloadQueueFilePath))
         {
             return;
@@ -400,8 +404,7 @@ public partial class MainWindow
             var items = JsonSerializer.Deserialize<List<DownloadQueueRecord>>(File.ReadAllText(DownloadQueueFilePath)) ?? [];
             foreach (var item in items.Where(item => !string.IsNullOrWhiteSpace(item.Title) && !string.IsNullOrWhiteSpace(item.VideoId)))
             {
-                // 失败状态持久化：重启后仍显示为失败，而不是静默变回等待。
-                _downloadQueue.Add(new DownloadQueueItem
+                var queueItem = new DownloadQueueItem
                 {
                     Title = item.Title,
                     Url = item.Url,
@@ -413,12 +416,14 @@ public partial class MainWindow
                     NamingAuthor = item.NamingAuthor,
                     NamingDate = item.NamingDate,
                     UploadDate = item.UploadDate,
-                    NamingTime = item.NamingTime ?? DateTime.Now,
-                    StageText = item.HasError ? "失败" : "等待",
-                    QueueStatusText = item.HasError ? "失败" : "等待中",
-                    QueueState = item.HasError ? DownloadQueueState.Error : DownloadQueueState.Waiting,
-                    HasError = item.HasError
-                });
+                    NamingTime = item.NamingTime ?? DateTime.Now
+                };
+                ApplyRestoredQueueItemProgress(queueItem, item.HasError);
+                if (queueItem.QueueState == DownloadQueueState.Paused)
+                {
+                    _hasPausedQueue = true;
+                }
+                _downloadQueue.Add(queueItem);
             }
         }
         catch (Exception ex)
@@ -426,7 +431,84 @@ public partial class MainWindow
             LogError("startup", $"读取下载队列失败: {DownloadQueueFilePath}", ex);
             AddStartupWarning("下载队列读取失败，已清空队列列表");
             _downloadQueue.Clear();
+            _hasPausedQueue = false;
         }
+    }
+
+    private void ApplyRestoredQueueItemProgress(DownloadQueueItem item, bool hasError)
+    {
+        var persisted = DownloadService.TryReadResumeProgress(item.TargetPath);
+        if (hasError)
+        {
+            // 失败状态持久化：重启后仍显示为失败，并回显已落盘的部分进度。
+            var status = persisted is null
+                ? "失败"
+                : persisted.Percentage is double pct
+                    ? $"失败（已下载 {pct:0.0}%）"
+                    : $"失败（已下载 {FormatBytes(persisted.BytesReceived)}）";
+            SetQueueItemVisualState(item, DownloadQueueState.Error, "失败", status,
+                showProgress: persisted?.Percentage is not null, progressValue: persisted?.Percentage);
+            return;
+        }
+
+        if (persisted is not null)
+        {
+            SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", FormatPausedProgressText(persisted),
+                showProgress: true, progressValue: persisted.Percentage);
+            return;
+        }
+
+        SetQueueItemVisualState(item, DownloadQueueState.Waiting, "等待", "等待中");
+    }
+
+    private static string FormatPausedProgressText(DownloadService.PersistedDownloadProgress persisted)
+    {
+        if (persisted.IsHls)
+        {
+            return persisted.Percentage is double hlsPct && persisted.TotalSegments > 0
+                ? $"已暂停 {hlsPct:0.0}% ({persisted.CompletedSegments}/{persisted.TotalSegments} 分片，{FormatBytes(persisted.BytesReceived)})"
+                : $"已暂停（已下载 {FormatBytes(persisted.BytesReceived)}）";
+        }
+
+        return persisted.Percentage is double pct && persisted.TotalBytes is long total
+            ? $"已暂停 {pct:0.0}% ({FormatBytes(persisted.BytesReceived)} / {FormatBytes(total)})"
+            : $"已暂停（已下载 {FormatBytes(persisted.BytesReceived)}）";
+    }
+
+    private void SetQueueItemPausedVisualState(DownloadQueueItem item, string? reason = null)
+    {
+        var persisted = DownloadService.TryReadResumeProgress(item.TargetPath);
+        var progressValue = persisted?.Percentage ?? item.ProgressValue;
+        string statusText;
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            statusText = progressValue is double pct
+                ? $"{reason}（已下载 {pct:0.0}%）"
+                : persisted is not null
+                    ? $"{reason}（已下载 {FormatBytes(persisted.BytesReceived)}）"
+                    : reason;
+        }
+        else if (persisted is not null)
+        {
+            statusText = FormatPausedProgressText(persisted);
+        }
+        else if (progressValue is double pct && pct > 0)
+        {
+            statusText = $"已暂停 {pct:0.0}%";
+        }
+        else
+        {
+            statusText = "已暂停";
+        }
+
+        SetQueueItemVisualState(
+            item,
+            DownloadQueueState.Paused,
+            "暂停",
+            statusText,
+            showProgress: progressValue.HasValue || persisted is not null,
+            isProgressIndeterminate: false,
+            progressValue: progressValue);
     }
 
     private async Task<bool> TrySaveDownloadQueueAsync(string category, string failureMessage)
@@ -952,12 +1034,18 @@ public partial class MainWindow
                 return;
             }
 
-            _hasPausedQueue = false;
             _queueRunSummaryState = QueueRunSummaryState.Completed;
-            foreach (var pendingItem in _downloadQueue.Where(i => i.QueueState == DownloadQueueState.Paused))
+            if (!useSelection)
             {
-                SetQueueItemVisualState(pendingItem, DownloadQueueState.Waiting, "等待", "等待中");
+                foreach (var pendingItem in _downloadQueue.Where(i => i.QueueState == DownloadQueueState.Paused))
+                {
+                    if (DownloadService.TryReadResumeProgress(pendingItem.TargetPath) is null)
+                    {
+                        SetQueueItemVisualState(pendingItem, DownloadQueueState.Waiting, "等待", "等待中");
+                    }
+                }
             }
+            _hasPausedQueue = _downloadQueue.Any(i => i.QueueState == DownloadQueueState.Paused);
             UpdateQueueRuntimeSummaryUi();
             StatusText.Text = useSelection
                 ? BuildQueueCompletionStatusText("选中项")
@@ -992,7 +1080,7 @@ public partial class MainWindow
         _currentQueueDownloadItem = item;
         item.IsDownloading = true;
         item.HasError = false;
-        SetQueueItemVisualState(item, DownloadQueueState.Resolving, "解析", "读取完整标题和视频源", showProgress: true, isProgressIndeterminate: true);
+        SetQueueItemVisualState(item, DownloadQueueState.Resolving, "解析", "读取完整标题和视频源", showProgress: true, isProgressIndeterminate: true, progressValue: item.ProgressValue);
         UpdateQueueRuntimeSummaryUi();
         LogInfo("queue", $"[{operationId}] 开始处理队列项: videoId={item.VideoId}, title={item.Title}, requestedQuality={item.Quality}");
 
@@ -1016,30 +1104,30 @@ public partial class MainWindow
             }
             catch (OperationCanceledException)
             {
-                SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: item.ProgressValue);
+                SetQueueItemPausedVisualState(item);
                 return QueueItemProcessResult.Paused();
             }
             catch (Exception ex) when (IsCloudflareSessionError(ex))
             {
                 try
                 {
-                    SetQueueItemVisualState(item, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true);
+                    SetQueueItemVisualState(item, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true, progressValue: item.ProgressValue);
                     UpdateQueueRuntimeSummaryUi();
                     var verified = await EnsureVerifiedSessionAsync("下载前遇到 Cloudflare 验证，正在打开验证窗口...", queueCancellationToken, ex);
                     if (!verified)
                     {
-                        SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                        SetQueueItemPausedVisualState(item, "站点验证未完成");
                         RequestQueuePause();
                         return QueueItemProcessResult.Paused();
                     }
 
-                    SetQueueItemVisualState(item, DownloadQueueState.Resolving, "解析", "读取完整标题和视频源", showProgress: true, isProgressIndeterminate: true);
+                    SetQueueItemVisualState(item, DownloadQueueState.Resolving, "解析", "读取完整标题和视频源", showProgress: true, isProgressIndeterminate: true, progressValue: item.ProgressValue);
                     UpdateQueueRuntimeSummaryUi();
                     source = await ResolveQueueItemSourceAsync(item, queueCancellationToken, forceRefresh: true);
                 }
                 catch (OperationCanceledException) when (queueCancellationToken.IsCancellationRequested)
                 {
-                    SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: item.ProgressValue);
+                    SetQueueItemPausedVisualState(item);
                     return QueueItemProcessResult.Paused();
                 }
                 catch (Exception innerEx) when (innerEx is not OperationCanceledException)
@@ -1077,7 +1165,7 @@ public partial class MainWindow
             }
             catch (OperationCanceledException)
             {
-                SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: item.ProgressValue);
+                SetQueueItemPausedVisualState(item);
                 return QueueItemProcessResult.Paused();
             }
             try
@@ -1085,7 +1173,8 @@ public partial class MainWindow
                 queueCancellationToken.ThrowIfCancellationRequested();
                 if (!_downloadQueue.Contains(item)) return QueueItemProcessResult.Removed();
 
-                SetQueueItemVisualState(item, DownloadQueueState.Downloading, "下载", "下载中", showProgress: true, progressValue: 0);
+                var initialProgress = item.ProgressValue ?? DownloadService.TryReadResumeProgress(item.TargetPath)?.Percentage ?? 0;
+                SetQueueItemVisualState(item, DownloadQueueState.Downloading, "下载", "下载中", showProgress: true, progressValue: initialProgress);
                 UpdateQueueRuntimeSummaryUi();
                 LogInfo("queue", $"[{operationId}] 开始下载队列项: videoId={item.VideoId}, quality={item.Quality}, type={item.Type}");
                 // 路径变化必须先落盘，避免应用意外退出后找不到这个断点；普通状态可合并。
@@ -1103,7 +1192,7 @@ public partial class MainWindow
                 {
                     if (queueCancellationToken.IsCancellationRequested)
                     {
-                        SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: item.ProgressValue);
+                        SetQueueItemPausedVisualState(item);
                         return QueueItemProcessResult.Paused();
                     }
 
@@ -1121,7 +1210,7 @@ public partial class MainWindow
         }
         catch (OperationCanceledException) when (queueCancellationToken.IsCancellationRequested)
         {
-            SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "已暂停", showProgress: true, progressValue: item.ProgressValue);
+            SetQueueItemPausedVisualState(item);
             return QueueItemProcessResult.Paused();
         }
         catch (Exception ex)
@@ -1202,10 +1291,17 @@ public partial class MainWindow
                 LogInfo("queue", $"当前下载项已被用户移除: videoId={_currentQueueDownloadItem?.VideoId}");
             }
 
-            if (!_isDownloadingQueue && _downloadQueue.Count == 0)
+            if (!_isDownloadingQueue)
             {
-                _hasPausedQueue = false;
-                ResetQueueRunSummaryState();
+                if (_downloadQueue.Count == 0)
+                {
+                    _hasPausedQueue = false;
+                    ResetQueueRunSummaryState();
+                }
+                else if (!_downloadQueue.Any(i => i.QueueState == DownloadQueueState.Paused))
+                {
+                    _hasPausedQueue = false;
+                }
             }
 
             if (!await TrySaveDownloadQueueAsync("queue", "保存下载队列失败"))

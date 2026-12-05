@@ -232,6 +232,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             {
                 CancelQueueItem(item);
             }
+            _downloadService?.WaitForActiveWritesToClose(TimeSpan.FromMilliseconds(800));
         }
 
         _isWindowClosing = true;

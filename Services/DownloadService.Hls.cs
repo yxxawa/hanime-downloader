@@ -7,11 +7,14 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace Hanime1Downloader.CSharp.Services;
 
 public sealed partial class DownloadService
 {
+    private sealed record HlsResumeMetadata(string Fingerprint, int TotalSegments);
+    internal const string HlsResumeMetadataFileName = "resume.json";
 
     private async Task<string> DownloadHlsAsync(
         Uri playlistUri,
@@ -63,8 +66,11 @@ public sealed partial class DownloadService
 
         Directory.CreateDirectory(workDirectory);
         var mergePath = Path.Combine(workDirectory, "merged.tmp");
+        var hlsResumeMetaPath = Path.Combine(workDirectory, HlsResumeMetadataFileName);
         RejectReparsePoint(mergePath);
+        RejectReparsePoint(hlsResumeMetaPath);
         var playlistFingerprint = CreatePlaylistFingerprint(playlistUri, playlist);
+        await AtomicFile.WriteAllTextAsync(hlsResumeMetaPath, JsonSerializer.Serialize(new HlsResumeMetadata(playlistFingerprint, playlist.Segments.Count))).ConfigureAwait(false);
         var totalBytes = 0L;
         var startedAt = DateTime.UtcNow;
         var speedWindow = new SpeedWindow();
@@ -268,24 +274,33 @@ public sealed partial class DownloadService
             ValidateHttpUrl(GetEffectiveRequestUri(response, uri).AbsoluteUri);
             response.EnsureSuccessStatusCode();
             EnsureMediaResponse(response);
-            await using var input = await response.Content.ReadAsStreamAsync(token);
-            await using var output = OpenHlsFile(temporaryPath, FileMode.Create, FileAccess.Write);
-            // Idle-timeout reads may still unwind after cancellation; do not return their buffer to a shared pool.
-            var buffer = new byte[64 * 1024];
-            long written = 0;
-            int count;
-            while ((count = await ReadWithIdleTimeoutAsync(input, buffer, token)) > 0)
+            var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            await using var _input = input.ConfigureAwait(false);
+            using var writeScope = TrackActiveFileWrite();
+            var output = OpenHlsFile(temporaryPath, FileMode.Create, FileAccess.Write);
+            try
             {
-                if (response.Content.Headers.ContentLength is long declared && count > declared - written)
-                    throw new IOException("HLS 分片正文超过声明的长度。");
-                await output.WriteAsync(buffer.AsMemory(0, count), token);
-                written += count;
-                onBytesRead(count);
+                // Idle-timeout reads may still unwind after cancellation; do not return their buffer to a shared pool.
+                var buffer = new byte[64 * 1024];
+                long written = 0;
+                int count;
+                while ((count = await ReadWithIdleTimeoutAsync(input, buffer, token).ConfigureAwait(false)) > 0)
+                {
+                    if (response.Content.Headers.ContentLength is long declared && count > declared - written)
+                        throw new IOException("HLS 分片正文超过声明的长度。");
+                    await output.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+                    written += count;
+                    onBytesRead(count);
+                }
+                if (response.Content.Headers.ContentLength is long expected && written != expected)
+                    throw new IOException($"HLS 分片响应提前结束：收到 {written} 字节，预期 {expected} 字节。");
+                await output.FlushAsync(token).ConfigureAwait(false);
+                return written;
             }
-            if (response.Content.Headers.ContentLength is long expected && written != expected)
-                throw new IOException($"HLS 分片响应提前结束：收到 {written} 字节，预期 {expected} 字节。");
-            await output.FlushAsync(token);
-            return written;
+            finally
+            {
+                await output.DisposeAsync().ConfigureAwait(false);
+            }
         }, cancellationToken);
     }
 
@@ -439,10 +454,10 @@ public sealed partial class DownloadService
 
     private static string CreatePlaylistFingerprint(Uri playlistUri, M3u8Playlist playlist)
     {
-        var builder = new StringBuilder(playlistUri.AbsoluteUri);
+        var builder = new StringBuilder(NormalizeResumeUrlKey(playlistUri));
         if (playlist.InitSegment is not null)
         {
-            builder.Append("|init:").Append(playlist.InitSegment.Uri.AbsoluteUri)
+            builder.Append("|init:").Append(NormalizeResumeUrlKey(playlist.InitSegment.Uri))
                 .Append(':').Append(playlist.InitSegment.ByteRange?.Offset)
                 .Append(':').Append(playlist.InitSegment.ByteRange?.Length);
         }
@@ -450,10 +465,10 @@ public sealed partial class DownloadService
         foreach (var segment in playlist.Segments)
         {
             builder.Append('|').Append(segment.Sequence)
-                .Append(':').Append(segment.Uri.AbsoluteUri)
+                .Append(':').Append(NormalizeResumeUrlKey(segment.Uri))
                 .Append(':').Append(segment.ByteRange?.Offset)
                 .Append(':').Append(segment.ByteRange?.Length)
-                .Append(':').Append(segment.Key?.Uri?.AbsoluteUri)
+                .Append(':').Append(segment.Key?.Uri is { } keyUri ? NormalizeResumeUrlKey(keyUri) : string.Empty)
                 .Append(':').Append(segment.Key?.Method);
             if (segment.Key?.Iv is { Length: > 0 } iv)
             {

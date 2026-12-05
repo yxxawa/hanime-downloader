@@ -217,6 +217,131 @@ internal static partial class Program
               hlsHtml.Contains("hls.startLoad()", StringComparison.Ordinal) &&
               hlsHtml.Contains("hls.recoverMediaError()", StringComparison.Ordinal),
             "PlayerPageBuilder emits visible error banner, seekApplied handshake, and HLS recovery");
+
+        // Signed-URL / rotated-edge MP4 resume and persisted progress reporting.
+        {
+            const string signedOld = "https://vdownload-3.hembed.invalid/407629-1080p.mp4?token=OLD_TOK&expires=111";
+            const string signedNew = "https://vdownload-8.hembed.invalid/407629-1080p.mp4?token=NEW_TOK&expires=222";
+            var signedPath = Path.Combine(Root, "signed-resume.mp4");
+            using (var seedClient = Client(_ =>
+            {
+                var res = Response(HttpStatusCode.OK, Bytes("OLD-"), tag: "\"6a9836f2-8\"");
+                res.Content.Headers.ContentLength = 8;
+                return res;
+            }))
+            {
+                await ExpectAsync<IOException>(() => Service(seedClient).DownloadAsync(signedOld, signedPath));
+            }
+
+            var persisted = DownloadService.TryReadResumeProgress(signedPath);
+            Check(persisted is { BytesReceived: 4, TotalBytes: 8, Percentage: 50d, IsHls: false },
+                "TryReadResumeProgress reads persisted MP4 partial progress from .tmp and .resume.tmp");
+
+            var resumedSigned = false;
+            using (var resumeClient = Client(req =>
+            {
+                resumedSigned = req.Headers.Range?.ToString() == "bytes=4-" &&
+                                req.Headers.IfRange?.EntityTag?.Tag == "\"6a9836f2-8\"";
+                var res = Partial(4, Bytes("TAIL"), 8, "\"6a9836f2-8\"");
+                res.RequestMessage = req;
+                return res;
+            }))
+            {
+                await Service(resumeClient).DownloadAsync(signedNew, signedPath);
+            }
+            Check(resumedSigned && File.ReadAllText(signedPath) == "OLD-TAIL" && !File.Exists(signedPath + ".tmp.resume.tmp"),
+                "MP4 resumes across refreshed query signature tokens and rotated CDN edge nodes when strong ETag matches");
+
+            // Different path or different domain must NOT reuse the partial file.
+            foreach (var (label, otherUrl) in new[]
+            {
+                ("different-path", "https://vdownload-8.hembed.invalid/999999-1080p.mp4?token=NEW"),
+                ("different-domain", "https://vdownload-8.other.invalid/407629-1080p.mp4?token=NEW")
+            })
+            {
+                var isolatedPath = Path.Combine(Root, $"no-cross-resume-{label}.mp4");
+                using (var seedClient = Client(_ =>
+                {
+                    var res = Response(HttpStatusCode.OK, Bytes("OLD-"), tag: "\"same\"");
+                    res.Content.Headers.ContentLength = 8;
+                    return res;
+                }))
+                {
+                    await ExpectAsync<IOException>(() => Service(seedClient).DownloadAsync(signedOld, isolatedPath));
+                }
+
+                var sentRange = false;
+                using (var freshClient = Client(req =>
+                {
+                    sentRange = req.Headers.Range is not null;
+                    return Response(HttpStatusCode.OK, Bytes("FRESH123"), tag: "\"same\"");
+                }))
+                {
+                    await Service(freshClient).DownloadAsync(otherUrl, isolatedPath);
+                }
+                Check(!sentRange && File.ReadAllText(isolatedPath) == "FRESH123",
+                    $"MP4 does not resume across {label}");
+            }
+        }
+
+        // Signed-URL / rotated-edge HLS segment cache reuse & persisted progress reporting.
+        {
+            var seg0 = TsPackets(1, 1);
+            var seg1 = TsPackets(1, 2);
+            var hlsPath = Path.Combine(Root, "signed-hls.mp4");
+            const string oldListUrl = "https://vdownload-3.hembed.invalid/hls/407629/index.m3u8?token=OLD";
+            const string newListUrl = "https://vdownload-8.hembed.invalid/hls/407629/index.m3u8?token=NEW";
+
+            using (var firstClient = new HttpClient(new Mock(async (req, token) =>
+            {
+                if (req.RequestUri!.AbsolutePath == "/hls/407629/index.m3u8")
+                    return Playlist("#EXTM3U\n#EXTINF:1,\nseg0.ts?token=OLD\n#EXTINF:1,\nseg1.ts?token=OLD\n#EXT-X-ENDLIST\n", oldListUrl);
+                if (req.RequestUri.AbsolutePath == "/hls/407629/seg0.ts")
+                    return Response(HttpStatusCode.OK, seg0, "video/mp2t");
+                // Wait until seg0 has been committed to disk so the parallel worker doesn't cancel seg0 before it finishes.
+                var deadline = DateTime.UtcNow + TimeoutForTest;
+                var hlsDir = hlsPath + ".hls";
+                while (DateTime.UtcNow < deadline &&
+                       (!Directory.Exists(hlsDir) || Directory.GetFiles(hlsDir, "segment_*_000000.bin").Length == 0))
+                {
+                    await Task.Delay(10, token);
+                }
+                return Response(HttpStatusCode.InternalServerError, []);
+            })))
+            {
+                await ExpectAsync<HttpRequestException>(() => Service(firstClient).DownloadAsync(oldListUrl, hlsPath));
+            }
+
+            var hlsProgress = DownloadService.TryReadResumeProgress(hlsPath);
+            Check(hlsProgress is { IsHls: true, CompletedSegments: 1, TotalSegments: 2, Percentage: 50d } &&
+                  hlsProgress.BytesReceived == seg0.Length,
+                "TryReadResumeProgress reports cached HLS segment progress from .hls/resume.json");
+
+            var fetchedSeg0OnResume = false;
+            var fetchedSeg1OnResume = false;
+            using (var secondClient = Client(req =>
+            {
+                if (req.RequestUri!.AbsolutePath == "/hls/407629/index.m3u8")
+                    return Playlist("#EXTM3U\n#EXTINF:1,\nseg0.ts?token=NEW\n#EXTINF:1,\nseg1.ts?token=NEW\n#EXT-X-ENDLIST\n", newListUrl);
+                if (req.RequestUri.AbsolutePath == "/hls/407629/seg0.ts")
+                {
+                    fetchedSeg0OnResume = true;
+                    return Response(HttpStatusCode.OK, seg0, "video/mp2t");
+                }
+                if (req.RequestUri.AbsolutePath == "/hls/407629/seg1.ts")
+                {
+                    fetchedSeg1OnResume = true;
+                    return Response(HttpStatusCode.OK, seg1, "video/mp2t");
+                }
+                return Response(HttpStatusCode.NotFound, []);
+            }))
+            {
+                var finalHls = await Service(secondClient).DownloadAsync(newListUrl, hlsPath);
+                Check(!fetchedSeg0OnResume && fetchedSeg1OnResume &&
+                      File.ReadAllBytes(finalHls).SequenceEqual(seg0.Concat(seg1)),
+                    "HLS reuses already downloaded segments across refreshed query tokens and rotated CDN edge nodes");
+            }
+        }
     }
 
     private static async Task CheckPostRestartQueueVerificationAndConcurrencyAsync()
@@ -251,14 +376,35 @@ internal static partial class Program
                     core.CookieManager.DeleteCookie(existing);
             }
 
+            var postVerifyResolveStarted = Signal();
+            var releasePostVerifyResolve = Signal();
             core.AddWebResourceRequestedFilter($"https://{host}/*", Microsoft.Web.WebView2.Core.CoreWebView2WebResourceContext.All);
-            core.WebResourceRequested += (_, e) =>
+            core.WebResourceRequested += async (_, e) =>
             {
                 var uri = new Uri(e.Request.Uri);
                 if (uri.Host != host) throw new InvalidOperationException("Unexpected external browser request.");
                 var query = uri.Query;
                 var vIdx = query.IndexOf("v=", StringComparison.OrdinalIgnoreCase);
-                if (vIdx >= 0) requestedWatchIds.Add(query[(vIdx + 2)..]);
+                var requestedId = vIdx >= 0 ? query[(vIdx + 2)..] : string.Empty;
+                if (requestedId.Length > 0) requestedWatchIds.Add(requestedId);
+                if (!browser.IsVisible && requestedId == "101" && !postVerifyResolveStarted.Task.IsCompleted)
+                {
+                    var deferral = e.GetDeferral();
+                    try
+                    {
+                        postVerifyResolveStarted.TrySetResult();
+                        await releasePostVerifyResolve.Task.WaitAsync(TimeoutForTest);
+                    }
+                    finally
+                    {
+                        var heldHtml = "<html><head><title>Video</title></head><body><h3 id='shareBtn-title'>Test Video</h3><video id='player'><source src='https://media.example.invalid/v1-720.mp4' size='720' type='video/mp4'/></video></body></html>";
+                        e.Response = core.Environment.CreateWebResourceResponse(
+                            new MemoryStream(Encoding.UTF8.GetBytes(heldHtml)),
+                            200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n");
+                        deferral.Complete();
+                    }
+                    return;
+                }
                 var html = "<html><head><title>Video</title></head><body><h3 id='shareBtn-title'>Test Video</h3><video id='player'><source src='https://media.example.invalid/v1-720.mp4' size='720' type='video/mp4'/></video></body></html>";
                 e.Response = core.Environment.CreateWebResourceResponse(
                     new MemoryStream(Encoding.UTF8.GetBytes(html)),
@@ -286,7 +432,7 @@ internal static partial class Program
                   Get(v3, "IsDownloading") is false && Get(v3, "ShowProgress") is false,
                 "starting/retrying queue after restart with uninitialized session opens verification popup immediately for active item only");
 
-            // Complete verification and gate v1 media download so we can verify v2/v3 are never preloaded.
+            // Complete verification and hold v1's post-verification watch fetch so we deterministically verify v2/v3 never preload.
             var cookie = core.CookieManager.CreateCookie("cf_clearance", "synthetic-restart-ok", host, "/");
             cookie.Expires = DateTime.UtcNow.AddMinutes(10);
             cookie.IsSecure = true;
@@ -294,16 +440,8 @@ internal static partial class Program
             startup.TrySetResult("done");
 
             await UntilAsync(() => !browser.IsVisible);
-            using var mediaClient = new HttpClient(new Mock(async (request, token) =>
-            {
-                if (request.Headers.Range is not null) return Partial(0, [1], 4);
-                firstDownloadStarted.TrySetResult();
-                await releaseFirstDownload.Task.WaitAsync(token);
-                return Response(HttpStatusCode.OK, Bytes("VID1"));
-            }));
-            SetField(window, "_downloadService", Service(mediaClient));
-
-            await Task.Delay(300);
+            await postVerifyResolveStarted.Task.WaitAsync(TimeoutForTest);
+            await Task.Delay(200);
             var requestedDistinct = requestedWatchIds.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             Check(requestedDistinct.Contains("101") && !requestedDistinct.Contains("102") && !requestedDistinct.Contains("103") &&
                   Get(v2, "IsDownloading") is false && Get(v2, "ShowProgress") is false &&
@@ -311,15 +449,61 @@ internal static partial class Program
                 "after verification completes, only the active downloading item loads while remaining queued items stay waiting");
 
             Call(window, "RequestQueuePause");
-            releaseFirstDownload.TrySetResult();
+            releasePostVerifyResolve.TrySetResult();
             await run.WaitAsync(TimeoutForTest);
         }
         finally
         {
             startup.TrySetResult("done");
             releaseFirstDownload.TrySetResult();
+            Call(window, "RequestQueuePause");
+            SetField(window, "_isDownloadingQueue", false);
             browser.ForceClose();
             window.Close();
+        }
+
+        // 2. Restarted app restores persisted progress from .tmp + .resume.tmp on LoadDownloadQueue.
+        {
+            using var unusedHttp2 = Client(_ => throw new InvalidOperationException("Unexpected network request."));
+            var restoreWindow = Setup(unusedHttp2, 1, "restart-progress-restore");
+            try
+            {
+                var dlDir = Path.Combine(Root, "restart-progress-restore");
+                Directory.CreateDirectory(dlDir);
+                var partialTarget = Path.Combine(dlDir, "partial.mp4");
+                var waitingTarget = Path.Combine(dlDir, "waiting.mp4");
+                await File.WriteAllBytesAsync(partialTarget + ".tmp", Bytes("HALF"));
+                await File.WriteAllTextAsync(partialTarget + ".tmp.resume.tmp", System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    RequestUrl = "https://vdownload-3.hembed.invalid/407629-1080p.mp4?token=OLD",
+                    ResponseUrl = "https://vdownload-3.hembed.invalid/407629-1080p.mp4?token=OLD",
+                    EntityTag = "\"etag-1\"",
+                    TotalBytes = 8L
+                }));
+                await File.WriteAllTextAsync(AppPaths.DownloadQueueFile, System.Text.Json.JsonSerializer.Serialize(new[]
+                {
+                    new { Title = "Partial Video", Url = "https://vdownload-3.hembed.invalid/407629-1080p.mp4?token=OLD", Type = "video/mp4", Quality = 1080, VideoId = "407629", TargetPath = partialTarget, HasError = false },
+                    new { Title = "Waiting Video", Url = "https://vdownload-3.hembed.invalid/407630-1080p.mp4?token=OLD", Type = "video/mp4", Quality = 1080, VideoId = "407630", TargetPath = waitingTarget, HasError = false }
+                }));
+
+                Call(restoreWindow, "LoadDownloadQueue");
+                var queue = ((System.Collections.IList)Field(restoreWindow, "_downloadQueue")!).Cast<object>().ToList();
+                Check(queue.Count == 2 &&
+                      Get(queue[0], "QueueState")?.ToString() == "Paused" &&
+                      Get(queue[0], "StageText")?.ToString() == "暂停" &&
+                      Get(queue[0], "ShowProgress") is true &&
+                      Get(queue[0], "ProgressValue") is double restoredPct && Math.Abs(restoredPct - 50d) < 0.01 &&
+                      (Get(queue[0], "QueueStatusText")?.ToString()?.Contains("50.0%", StringComparison.Ordinal) ?? false) &&
+                      Get(queue[1], "QueueState")?.ToString() == "Waiting" &&
+                      Get(queue[1], "ShowProgress") is false &&
+                      Field(restoreWindow, "_hasPausedQueue") is true,
+                    "LoadDownloadQueue restores persisted partial progress bar and paused state on restart");
+            }
+            finally
+            {
+                try { File.Delete(AppPaths.DownloadQueueFile); } catch { }
+                restoreWindow.Close();
+            }
         }
     }
 

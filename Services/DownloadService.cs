@@ -23,8 +23,46 @@ public sealed partial class DownloadService
     private readonly DownloadRetryPolicy _retryPolicy;
     private readonly TimeSpan _readIdleTimeout;
     private readonly ConcurrentDictionary<Uri, byte[]> _keyCache = new();
+    private readonly ConcurrentDictionary<int, TaskCompletionSource> _activeFileWrites = new();
+    private int _activeFileWriteSequence;
     /// <summary>HLS 分片并行下载并发数。</summary>
     private const int HlsSegmentConcurrency = 4;
+
+    private IDisposable TrackActiveFileWrite()
+    {
+        var id = Interlocked.Increment(ref _activeFileWriteSequence);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _activeFileWrites[id] = completion;
+        return new ActiveFileWriteScope(this, id, completion);
+    }
+
+    /// <summary>退出前短暂等待正在写入的临时文件句柄在后台线程落盘关闭，避免缓冲丢失且不阻塞于 UI 线程。</summary>
+    public void WaitForActiveWritesToClose(TimeSpan timeout)
+    {
+        var tasks = _activeFileWrites.Values.Select(tcs => tcs.Task).ToArray();
+        if (tasks.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Task.WhenAll(tasks).Wait(timeout);
+        }
+        catch
+        {
+            // 退出时尽最大努力等待文件句柄落盘关闭，不阻断进程退出。
+        }
+    }
+
+    private sealed class ActiveFileWriteScope(DownloadService owner, int id, TaskCompletionSource completion) : IDisposable
+    {
+        public void Dispose()
+        {
+            owner._activeFileWrites.TryRemove(id, out _);
+            completion.TrySetResult();
+        }
+    }
 
     public DownloadService(
         HttpClient httpClient,

@@ -20,7 +20,7 @@
 
 | 浅色模式 | 深色模式 |
 | :---: | :---: |
-| ![主界面 · 浅色模式](docs/images/main-light.png) | ![主界面 · 深色模式](docs/images/main-dark.png) |
+| ![主界面 · 浅色模式](docs/images/main-light.jpg) | ![主界面 · 深色模式](docs/images/main-dark.jpg) |
 
 ---
 
