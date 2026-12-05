@@ -144,18 +144,35 @@ public partial class MainWindow
         RefreshDownloadedFlags();
     }
 
-    /// <summary>按当前历史列表重建 videoId 集合（下载完成 / 删除 / 清空历史后调用）。</summary>
+    /// <summary>按当前历史列表重建 videoId 集合（跨镜像站点兼容，切站后仍保留「已下载」徽章）。</summary>
     private void RebuildHistoryVideoIds()
     {
         _historyVideoIds.Clear();
         foreach (var item in _historyItems)
         {
-            var match = BuildVideoLinkRegex().Match(item.Url);
-            if (match.Success)
+            if (TryExtractHistoryVideoId(item.Url, out var videoId))
             {
-                _historyVideoIds.Add(match.Groups[1].Value);
+                _historyVideoIds.Add(videoId);
             }
         }
+    }
+
+    private static bool TryExtractHistoryVideoId(string? url, out string videoId)
+    {
+        videoId = string.Empty;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return false;
+        }
+
+        var match = Regex.Match(url, @"(?:[?&]v=|/watch/)(\d+)", RegexOptions.IgnoreCase);
+        if (match.Success)
+        {
+            videoId = match.Groups[1].Value;
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>把「已下载」标记同步到已加载的搜索结果 / 收藏 / 相关视频列表。</summary>
@@ -195,12 +212,33 @@ public partial class MainWindow
 
     private async Task SaveDownloadHistoryAsync()
     {
-        // 按视频页 URL 去重并截断到 2000 条，避免历史无限增长。
+        // 按实际输出文件路径去重（同视频不同画质各自保留），无路径时回退按 URL 去重，并限制最多 2000 条。
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pruned = _historyItems
-            .Where(item => !string.IsNullOrWhiteSpace(item.Url) && seen.Add(item.Url))
-            .Take(2000)
-            .ToList();
+        var pruned = new List<DownloadHistoryItem>();
+        foreach (var item in _historyItems)
+        {
+            var key = !string.IsNullOrWhiteSpace(item.FullPath) ? item.FullPath : item.Url;
+            if (string.IsNullOrWhiteSpace(key) || !seen.Add(key))
+            {
+                continue;
+            }
+
+            pruned.Add(item);
+            if (pruned.Count >= 2000)
+            {
+                break;
+            }
+        }
+
+        if (pruned.Count != _historyItems.Count)
+        {
+            _historyItems.Clear();
+            foreach (var item in pruned)
+            {
+                _historyItems.Add(item);
+            }
+        }
+
         await AtomicFile.WriteAllTextAsync(DownloadHistoryFilePath, JsonSerializer.Serialize(pruned.Select(item => item.RawText), FavoritesJsonOptions));
     }
 
@@ -268,6 +306,7 @@ public partial class MainWindow
         var fullPath = item.FullPath;
         if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
         {
+            item.RefreshFileState();
             StatusText.Text = "历史记录中没有可用的文件路径。";
             return;
         }

@@ -22,7 +22,7 @@ public sealed partial class HanimeApiClient
     [GeneratedRegex(@"(\d{4}-\d{2}-\d{2})")]
     private static partial Regex DateRegex();
 
-    [GeneratedRegex(@"观看次数[：:]\s*([^\s]+)")]
+    [GeneratedRegex(@"(?:观看次数|觀看次數)[：:]\s*([^\s]+)")]
     private static partial Regex ViewsRegex();
 
     [GeneratedRegex("https?://[^\"'\\s>]+\\.(?:mp4|m3u8)[^\"'\\s>]*", RegexOptions.IgnoreCase)]
@@ -46,6 +46,6 @@ public sealed partial class HanimeApiClient
     [GeneratedRegex(@"下一頁|下一页|>|»", RegexOptions.IgnoreCase)]
     private static partial Regex NextPageTextRegex();
 
-    [GeneratedRegex(@"next|page=\d+", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\bnext\b", RegexOptions.IgnoreCase)]
     private static partial Regex NextPageHrefRegex();
 }

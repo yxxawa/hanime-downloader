@@ -28,18 +28,26 @@ public partial class MainWindow
 
     private async void TitleText_OnMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        var title = TitleText.Text;
-        if (string.IsNullOrWhiteSpace(title) || title == "请选择左侧视频查看详情。") return;
-        try { Clipboard.SetDataObject(title, false); } catch { return; }
-        var pos = e.GetPosition(TitleText);
-        Canvas.SetLeft(TitleCopiedHint, pos.X);
-        TitleCopiedHint.Visibility = Visibility.Visible;
-        _titleCopiedHintCts?.Cancel();
-        _titleCopiedHintCts?.Dispose();
-        _titleCopiedHintCts = new CancellationTokenSource();
-        var cts = _titleCopiedHintCts;
-        try { await Task.Delay(1500, cts.Token); } catch (OperationCanceledException) { return; }
-        TitleCopiedHint.Visibility = Visibility.Collapsed;
+        try
+        {
+            var title = TitleText.Text;
+            if (string.IsNullOrWhiteSpace(title) || title == "请选择左侧视频查看详情。") return;
+            var pos = e.GetPosition(TitleText);
+            if (!await ClipboardHelper.TrySetTextAsync(title) || _isWindowClosing) return;
+            Canvas.SetLeft(TitleCopiedHint, pos.X);
+            TitleCopiedHint.Visibility = Visibility.Visible;
+            _titleCopiedHintCts?.Cancel();
+            _titleCopiedHintCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _titleCopiedHintCts = cts;
+            try { await Task.Delay(1500, cts.Token); } catch (OperationCanceledException) { return; }
+            if (_isWindowClosing || !ReferenceEquals(_titleCopiedHintCts, cts)) return;
+            TitleCopiedHint.Visibility = Visibility.Collapsed;
+        }
+        catch (Exception ex)
+        {
+            LogError("details", "复制标题失败", ex);
+        }
     }
 
     private async Task LoadDetailsAsync(VideoSummary summary, bool isRetry = false)
@@ -62,8 +70,6 @@ public partial class MainWindow
         var requestVersion = Interlocked.Increment(ref _detailsRequestVersion);
         var requestedVideoId = summary.VideoId;
         _isLoadingDetails = true;
-        QueueSourceButton.IsEnabled = false;
-        DownloadButton.IsEnabled = false;
         SourcesList.ItemsSource = null;
         SourcesSummaryText.Text = "正在读取详情与视频源...";
         StatusText.Text = $"正在读取 {requestedVideoId} 的详情...";
@@ -116,15 +122,32 @@ public partial class MainWindow
         }
         catch (Exception ex) when (IsCloudflareSessionError(ex))
         {
-            if (requestVersion != Volatile.Read(ref _detailsRequestVersion) ||
+            if (_isWindowClosing ||
+                requestVersion != Volatile.Read(ref _detailsRequestVersion) ||
                 !string.Equals((GetSelectedVideoSummary()?.VideoId) ?? requestedVideoId, requestedVideoId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
 
             SourcesSummaryText.Text = "当前会话失效，正在等待 Cloudflare 重验...";
-            var restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", cancellationTokenSource.Token, ex);
-            if (restored && !isRetry && !cancellationTokenSource.IsCancellationRequested)
+            bool restored;
+            try
+            {
+                restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", cancellationTokenSource.Token, ex);
+            }
+            catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested || _isWindowClosing)
+            {
+                return;
+            }
+
+            if (_isWindowClosing ||
+                cancellationTokenSource.IsCancellationRequested ||
+                requestVersion != Volatile.Read(ref _detailsRequestVersion))
+            {
+                return;
+            }
+
+            if (restored && !isRetry)
             {
                 SourcesSummaryText.Text = "会话已恢复，正在重新读取详情与视频源...";
                 await LoadDetailsAsync(summary, isRetry: true);
@@ -137,7 +160,8 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            if (requestVersion != Volatile.Read(ref _detailsRequestVersion) ||
+            if (_isWindowClosing ||
+                requestVersion != Volatile.Read(ref _detailsRequestVersion) ||
                 !string.Equals((GetSelectedVideoSummary()?.VideoId) ?? requestedVideoId, requestedVideoId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -153,8 +177,6 @@ public partial class MainWindow
             {
                 _detailsLoadCancellationTokenSource = null;
                 _isLoadingDetails = false;
-                DownloadButton.IsEnabled = SourcesList.SelectedItem is VideoSource;
-                QueueSourceButton.IsEnabled = SourcesList.SelectedItem is VideoSource;
             }
 
             cancellationTokenSource.Dispose();
@@ -197,8 +219,6 @@ public partial class MainWindow
         CopyUrlButton.IsEnabled = false;
         OpenVideoPageButton.IsEnabled = false;
         UpdateFavoriteButtonState();
-        QueueSourceButton.IsEnabled = false;
-        DownloadButton.IsEnabled = false;
     }
 
     private void ApplyVideoDetails(VideoDetails details)
@@ -224,8 +244,6 @@ public partial class MainWindow
         CopyUrlButton.IsEnabled = !string.IsNullOrWhiteSpace(details.Url);
         OpenVideoPageButton.IsEnabled = !string.IsNullOrWhiteSpace(details.Url);
         UpdateFavoriteButtonState(details.VideoId);
-        QueueSourceButton.IsEnabled = SourcesList.SelectedItem is VideoSource;
-        DownloadButton.IsEnabled = SourcesList.SelectedItem is VideoSource;
         ApplyVideoDetailsVisibility();
     }
 
@@ -255,14 +273,14 @@ public partial class MainWindow
             Owner = this,
             Title = $"视频信息 - {titleText}",
             Width = 680,
-            Height = 420,
+            Height = 440,
             MinWidth = 520,
             MinHeight = 320,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = AppThemeService.GetBrush("ThemeSurfaceBrush")
+            Background = AppThemeService.GetBrush("ThemeDialogBackgroundBrush")
         };
 
-        var root = new Grid { Margin = new Thickness(12) };
+        var root = new Grid { Margin = new Thickness(18) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.PreviewMouseLeftButtonDown += (_, e) => TryStartDialogDrag(window, e);
@@ -270,32 +288,24 @@ public partial class MainWindow
         var headerBorder = new Border
         {
             Background = Brushes.Transparent,
-            Padding = new Thickness(0, 0, 0, 6),
+            Padding = new Thickness(0, 0, 0, 12),
             Cursor = Cursors.SizeAll
         };
 
         var header = new DockPanel { LastChildFill = false };
         header.Children.Add(new TextBlock
         {
-            Text = "信息",
-            FontSize = 16,
+            Text = "视频详情",
+            FontSize = 18,
             FontWeight = FontWeights.SemiBold,
-            Foreground = AppThemeService.GetBrush("ThemeTextBrush")
-        });
-        header.Children.Add(new TextBlock
-        {
-            Margin = new Thickness(10, 2, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = AppThemeService.GetBrush("ThemeTextMutedBrush"),
-            FontSize = 10,
-            Text = "基础信息"
+            Foreground = AppThemeService.GetBrush("ThemeTextPrimaryBrush")
         });
         DockPanel.SetDock(header.Children[^1], Dock.Left);
 
         var coverButton = new Button
         {
-            Width = 64,
-            Height = 24,
+            MinWidth = 84,
+            Height = 32,
             Content = "查看封面",
             IsEnabled = !string.IsNullOrWhiteSpace(details.CoverUrl),
             Visibility = _settings.VideoDetailsVisibility.Cover ? Visibility.Visible : Visibility.Collapsed
@@ -318,12 +328,11 @@ public partial class MainWindow
 
         var infoBorder = new Border
         {
-            Margin = new Thickness(0, 6, 0, 0),
-            Padding = new Thickness(10, 8, 10, 8),
-            Background = AppThemeService.GetBrush("ThemeSurfaceAltBrush"),
-            BorderBrush = AppThemeService.GetBrush("ThemeBorderAltBrush"),
+            Padding = new Thickness(16, 14, 16, 14),
+            Background = AppThemeService.GetBrush("ThemeSurfaceBrush"),
+            BorderBrush = AppThemeService.GetBrush("ThemeBorderBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(2)
+            CornerRadius = new CornerRadius(10)
         };
         Grid.SetRow(infoBorder, 1);
 
@@ -365,7 +374,7 @@ public partial class MainWindow
         }
 
         var infoGrid = new Grid();
-        infoGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
+        infoGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
         infoGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         for (var i = 0; i < visibleRows.Count; i++)
         {
@@ -376,7 +385,7 @@ public partial class MainWindow
         infoBorder.Child = scrollViewer;
         root.Children.Add(infoBorder);
 
-        window.Content = root;
+        CustomWindowChrome.WrapWithSlimTitleBar(window, root, window.Title, darkChrome: false, showMinMax: false);
         window.ShowDialog();
         StatusText.Text = $"已查看 {details.VideoId} 的详情。";
     }
@@ -405,10 +414,10 @@ public partial class MainWindow
         var labelText = new TextBlock
         {
             Text = label,
-            Margin = new Thickness(0, 2, 10, 2),
-            Foreground = AppThemeService.GetBrush("ThemeTextSubtleBrush"),
-            FontWeight = FontWeights.SemiBold,
-            FontSize = 11,
+            Margin = new Thickness(0, 4, 12, 4),
+            Foreground = AppThemeService.GetBrush("ThemeTextMutedBrush"),
+            FontWeight = FontWeights.Medium,
+            FontSize = 12.5,
             VerticalAlignment = VerticalAlignment.Top
         };
         Grid.SetRow(labelText, row);
@@ -417,9 +426,9 @@ public partial class MainWindow
         var valueText = new TextBlock
         {
             Text = value,
-            Margin = new Thickness(0, 2, 0, 2),
+            Margin = new Thickness(0, 4, 0, 4),
             Foreground = AppThemeService.GetBrush("ThemeTextBrush"),
-            FontSize = 11,
+            FontSize = 12.5,
             VerticalAlignment = VerticalAlignment.Top,
             TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap,
             TextTrimming = wrap ? TextTrimming.None : TextTrimming.CharacterEllipsis
@@ -443,7 +452,12 @@ public partial class MainWindow
         TagsLabel.Visibility = _settings.VideoDetailsVisibility.Tags ? Visibility.Visible : Visibility.Collapsed;
         TagsText.Visibility = _settings.VideoDetailsVisibility.Tags ? Visibility.Visible : Visibility.Collapsed;
         PreviewCoverButton.Visibility = _settings.VideoDetailsVisibility.Cover ? Visibility.Visible : Visibility.Collapsed;
-        RelatedList.Visibility = _settings.VideoDetailsVisibility.RelatedVideos ? Visibility.Visible : Visibility.Collapsed;
+        var showRelated = _settings.VideoDetailsVisibility.RelatedVideos;
+        RelatedList.Visibility = showRelated ? Visibility.Visible : Visibility.Collapsed;
+        RelatedVideosSection.Visibility = showRelated ? Visibility.Visible : Visibility.Collapsed;
+        RelatedVideosRow.Height = showRelated ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+        RelatedVideosRow.MinHeight = showRelated ? 96 : 0;
+        VideoSourcesRow.Height = showRelated ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
     }
 
     private string BuildSourcesSummaryText(VideoDetails details)
@@ -503,6 +517,10 @@ public partial class MainWindow
 
         StatusText.Text = "正在加载封面...";
         var bitmap = await ThumbnailCacheService.GetAsync(details.CoverUrl, 1280);
+        if (_isWindowClosing)
+        {
+            return;
+        }
         if (bitmap is null)
         {
             StatusText.Text = "封面加载失败。";
@@ -516,26 +534,25 @@ public partial class MainWindow
             MaxWidth = 640,
             MaxHeight = 480
         };
+        var previewBorder = new System.Windows.Controls.Border
+        {
+            Background = Brushes.Black,
+            Padding = new Thickness(12),
+            Child = image
+        };
         var window = new Window
         {
-            Style = null,
             Owner = this,
             ShowInTaskbar = false,
-            Title = details.Title,
+            Title = SimplifiedChineseConverter.ToSimplified(details.Title),
             Width = 720,
             Height = 560,
             MinWidth = 520,
             MinHeight = 420,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = Brushes.Black,
-            Content = new System.Windows.Controls.Border
-            {
-                Background = Brushes.Black,
-                Padding = new Thickness(12),
-                Child = image
-            }
+            Background = Brushes.Black
         };
-        window.ClearValue(Window.IconProperty);
+        CustomWindowChrome.WrapWithSlimTitleBar(window, previewBorder, window.Title, darkChrome: true, showMinMax: true);
         window.ShowDialog();
         StatusText.Text = "已打开封面预览。";
     }
@@ -551,45 +568,56 @@ public partial class MainWindow
         var description = string.IsNullOrWhiteSpace(_currentDetails.Description)
             ? "暂无简介。"
             : SimplifiedChineseConverter.ToSimplified(_currentDetails.Description);
+        var descBorder = new System.Windows.Controls.Border
+        {
+            Margin = new Thickness(18),
+            Padding = new Thickness(18, 16, 18, 16),
+            Background = AppThemeService.GetBrush("ThemeSurfaceBrush"),
+            BorderBrush = AppThemeService.GetBrush("ThemeBorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Child = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock
+                {
+                    Text = description,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 13.5,
+                    Foreground = AppThemeService.GetBrush("ThemeTextBrush"),
+                    LineHeight = 25
+                }
+            }
+        };
         var window = new Window
         {
             Owner = this,
             Title = $"简介 - {SimplifiedChineseConverter.ToSimplified(_currentDetails.Title)}",
-            Width = 760,
-            Height = 520,
+            Width = 740,
+            Height = 500,
             MinWidth = 520,
             MinHeight = 360,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = AppThemeService.GetBrush("ThemeSurfaceBrush"),
-            Content = new System.Windows.Controls.Border
-            {
-                Padding = new Thickness(16),
-                Child = new ScrollViewer
-                {
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    Content = new TextBlock
-                    {
-                        Text = description,
-                        TextWrapping = TextWrapping.Wrap,
-                        FontSize = 13,
-                        Foreground = AppThemeService.GetBrush("ThemeTextBrush"),
-                        LineHeight = 24
-                    }
-                }
-            }
+            Background = AppThemeService.GetBrush("ThemeDialogBackgroundBrush")
         };
+        CustomWindowChrome.WrapWithSlimTitleBar(window, descBorder, window.Title, darkChrome: false, showMinMax: false);
         window.ShowDialog();
     }
 
-    private void CopyVideoUrlButton_OnClick(object sender, RoutedEventArgs e)
+    private async void CopyVideoUrlButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(UrlText.Text))
+        var url = UrlText.Text;
+        if (string.IsNullOrWhiteSpace(url))
         {
             StatusText.Text = "当前详情没有可复制的链接。";
             return;
         }
 
-        try { Clipboard.SetText(UrlText.Text); } catch { return; }
+        if (!await ClipboardHelper.TrySetTextAsync(url))
+        {
+            return;
+        }
+
         StatusText.Text = "已复制视频链接。";
     }
 
@@ -598,6 +626,12 @@ public partial class MainWindow
         if (string.IsNullOrWhiteSpace(UrlText.Text))
         {
             StatusText.Text = "当前详情没有可打开的链接。";
+            return;
+        }
+
+        if (!UpdateChecker.IsSafeHttpUrl(UrlText.Text))
+        {
+            StatusText.Text = "当前视频页面链接无效。";
             return;
         }
 
@@ -631,29 +665,39 @@ public partial class MainWindow
         }
 
         var loadOptions = requestedLoadOptions ?? GetActiveVideoDetailsLoadOptions();
-        var cacheKey = $"{videoId}:{(int)loadOptions}";
+        var siteHost = SiteSessionContext.NormalizeHost(_settings.SiteHost);
+        var videoPrefix = $"{siteHost}:{videoId}:";
+        var cacheKey = $"{videoPrefix}{(int)loadOptions}";
+        var legacyPrefix = $"{videoId}:";
+        var legacyCacheKey = $"{legacyPrefix}{(int)loadOptions}";
 
         if (forceRefresh)
         {
-            foreach (var key in _videoDetailsCache.Keys.Where(key => key.StartsWith($"{videoId}:", StringComparison.OrdinalIgnoreCase)).ToList())
+            foreach (var key in _videoDetailsCache.Keys.Where(key =>
+                         key.StartsWith(videoPrefix, StringComparison.OrdinalIgnoreCase) ||
+                         key.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase)).ToList())
             {
                 _videoDetailsCache.Remove(key);
             }
 
-            foreach (var key in _videoDetailsInFlight.Keys.Where(key => key.StartsWith($"{videoId}:", StringComparison.OrdinalIgnoreCase)).ToList())
+            foreach (var key in _videoDetailsInFlight.Keys.Where(key =>
+                         key.StartsWith(videoPrefix, StringComparison.OrdinalIgnoreCase) ||
+                         key.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase)).ToList())
             {
                 _videoDetailsInFlight.Remove(key);
             }
         }
 
-        if (_videoDetailsCache.TryGetValue(cacheKey, out var cached))
+        if (_videoDetailsCache.TryGetValue(cacheKey, out var cached) ||
+            _videoDetailsCache.TryGetValue(legacyCacheKey, out cached))
         {
             LogInfoThrottled("details", $"[details-cache] 命中详情缓存: {cacheKey}", TimeSpan.FromSeconds(3));
             return cached;
         }
 
         var cachedSuperset = _videoDetailsCache
-            .Where(pair => pair.Key.StartsWith($"{videoId}:", StringComparison.OrdinalIgnoreCase))
+            .Where(pair => pair.Key.StartsWith(videoPrefix, StringComparison.OrdinalIgnoreCase) ||
+                           pair.Key.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase))
             .Select(pair => pair.Value)
             .FirstOrDefault(details => (details.LoadOptions & loadOptions) == loadOptions);
         if (cachedSuperset is not null)
@@ -668,7 +712,10 @@ public partial class MainWindow
             try { return await existingTask.WaitAsync(cancellationToken); }
             catch (Exception) when (existingTask.IsFaulted || existingTask.IsCanceled)
             {
-                _videoDetailsInFlight.Remove(cacheKey);
+                if (_videoDetailsInFlight.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, existingTask))
+                {
+                    _videoDetailsInFlight.Remove(cacheKey);
+                }
             }
         }
 
@@ -680,15 +727,38 @@ public partial class MainWindow
 
         // Use CancellationToken.None so the shared task is not tied to any single caller's token
         var detailsTask = apiClient.GetDetailsAsync(videoId, loadOptions, CancellationToken.None, forceRefresh);
+        _ = detailsTask.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         _videoDetailsInFlight[cacheKey] = detailsTask;
         try
         {
             var details = await detailsTask.WaitAsync(cancellationToken);
-            if (details is not null)
+            if (details is not null &&
+                ReferenceEquals(_apiClient, apiClient) &&
+                string.Equals(SiteSessionContext.NormalizeHost(_settings.SiteHost), siteHost, StringComparison.OrdinalIgnoreCase))
             {
                 StoreVideoDetailsCache(cacheKey, details);
             }
             return details;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 调用方提前取消时，安排在后台任务结束后清理 _videoDetailsInFlight，防止过期任务常驻。
+            _ = detailsTask.ContinueWith(
+                _ => Dispatcher.BeginInvoke(() =>
+                {
+                    if (_videoDetailsInFlight.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, detailsTask))
+                    {
+                        _videoDetailsInFlight.Remove(cacheKey);
+                    }
+                }),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            throw;
         }
         catch
         {
@@ -700,7 +770,7 @@ public partial class MainWindow
         }
         finally
         {
-            if (_videoDetailsInFlight.TryGetValue(cacheKey, out var inFlight) && ReferenceEquals(inFlight, detailsTask) && detailsTask.IsCompletedSuccessfully)
+            if (_videoDetailsInFlight.TryGetValue(cacheKey, out var inFlight) && ReferenceEquals(inFlight, detailsTask) && detailsTask.IsCompleted)
             {
                 _videoDetailsInFlight.Remove(cacheKey);
             }
@@ -728,6 +798,18 @@ public partial class MainWindow
         }
     }
 
+    private void SavePlayerSettingsSafely()
+    {
+        try
+        {
+            SaveSettings();
+        }
+        catch (Exception ex)
+        {
+            LogError("player", "保存播放器窗口设置失败", ex);
+        }
+    }
+
     private async Task PlayVideoSummaryAsync(VideoSummary summary)
     {
         try
@@ -739,6 +821,10 @@ public partial class MainWindow
 
             // 播放只需要视频源：走 download 页轻量加载。
             var details = await GetOrLoadVideoDetailsAsync(summary.VideoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources);
+            if (_isWindowClosing)
+            {
+                return;
+            }
             if (details is null)
             {
                 StatusText.Text = "读取详情失败。";
@@ -752,13 +838,14 @@ public partial class MainWindow
                 return;
             }
 
-            _currentDetails = details;
-            _currentDetailsVideoId = details.VideoId;
-
             var title = details.Title;
             StatusText.Text = $"正在打开播放窗口: {title} ({source.QualityText})";
-            var player = new Views.PlayerWindow(_settings) { Owner = this };
+            var player = new Views.PlayerWindow(_settings, SavePlayerSettingsSafely) { Owner = this };
             await player.OpenAsync(title, source.Url, source.Type, details.VideoId);
+            if (_isWindowClosing)
+            {
+                return;
+            }
 
             try
             {
@@ -775,7 +862,10 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"播放失败: {ex.Message}";
+            if (!_isWindowClosing)
+            {
+                StatusText.Text = $"播放失败: {ex.Message}";
+            }
         }
     }
 
@@ -789,9 +879,14 @@ public partial class MainWindow
         try
         {
             var title = _currentDetails?.Title ?? GetSelectedVideoSummary()?.Title ?? source.QualityText;
+            var videoId = _currentDetailsVideoId;
             StatusText.Text = $"正在打开播放窗口: {title} ({source.QualityText})";
-            var player = new Views.PlayerWindow(_settings) { Owner = this };
-            await player.OpenAsync(title, source.Url, source.Type, _currentDetailsVideoId);
+            var player = new Views.PlayerWindow(_settings, SavePlayerSettingsSafely) { Owner = this };
+            await player.OpenAsync(title, source.Url, source.Type, videoId);
+            if (_isWindowClosing)
+            {
+                return;
+            }
 
             try
             {
@@ -808,24 +903,24 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            StatusText.Text = $"播放失败: {ex.Message}";
+            if (!_isWindowClosing)
+            {
+                StatusText.Text = $"播放失败: {ex.Message}";
+            }
         }
     }
 
     private void SourcesList_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var hasSelection = SourcesList.SelectedItem is VideoSource;
-        QueueSourceButton.IsEnabled = hasSelection && !_isLoadingDetails;
-        DownloadButton.IsEnabled = hasSelection && !_isLoadingDetails;
     }
 
     private void SourcesList_OnMouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (_isLoadingDetails || SourcesList.SelectedItem is not VideoSource)
+        if (_isLoadingDetails || SourcesList.SelectedItem is not VideoSource source)
         {
             return;
         }
 
-        QueueSourceButton_OnClick(sender, new RoutedEventArgs());
+        QueueVideoSource(source);
     }
 }

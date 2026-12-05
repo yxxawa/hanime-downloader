@@ -28,6 +28,7 @@ public partial class SettingsDialog : Window
     private bool _closed;
     private bool _editingAccount;
     private bool _isBindingAccount;
+    private CancellationTokenSource? _bindAccountCts;
     private string _boundEmail;
     private string _boundUserId;
     private string _boundUserName;
@@ -35,6 +36,8 @@ public partial class SettingsDialog : Window
 
     public AppSettings Settings { get; }
     public bool AccountBindingChanged { get; private set; }
+    public HanimeAccountIdentity? BoundAccountIdentity =>
+        HasBoundAccount ? new HanimeAccountIdentity(_boundUserId, _boundUserName, _boundEmail) : null;
 
     public SettingsDialog(AppSettings currentSettings, Func<string, string, Task<HanimeAccountIdentity>>? bindAccountAsync = null)
     {
@@ -61,6 +64,7 @@ public partial class SettingsDialog : Window
             MaxConcurrentDownloads = currentSettings.MaxConcurrentDownloads,
             MaxRetries = currentSettings.MaxRetries,
             SearchHistory = currentSettings.SearchHistory.ToList(),
+            IgnoredStartupUpdateVersion = currentSettings.IgnoredStartupUpdateVersion,
             VideoDetailsVisibility = new VideoDetailsVisibilitySettings
             {
                 Title = currentSettings.VideoDetailsVisibility.Title,
@@ -75,7 +79,15 @@ public partial class SettingsDialog : Window
         };
 
         InitializeComponent();
-        Closed += (_, _) => { _closed = true; AccountPasswordBox.Clear(); };
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 32, maximizeButton: MaximizeButton, closeButton: CloseButton, maximizeGlyph: MaximizeGlyph);
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            try { _bindAccountCts?.Cancel(); } catch (ObjectDisposedException) { }
+            _bindAccountCts?.Dispose();
+            _bindAccountCts = null;
+            AccountPasswordBox.Clear();
+        };
         VersionText.Text = "v" + UpdateChecker.GetCurrentVersion();
         foreach (var option in PresetSites) _siteOptions.Add(option);
         foreach (var host in Settings.CustomSiteHosts.Append(_originalSite).Select(NormalizeSiteHost).OfType<string>())
@@ -100,9 +112,28 @@ public partial class SettingsDialog : Window
         LargeSearchResultCoversCheckBox.IsChecked = Settings.LargeSearchResultCovers;
         PersistQueueCheckBox.IsChecked = Settings.PersistDownloadQueue;
         SetDetailsControls(Settings.VideoDetailsVisibility);
+        SyncThemeCardsFromCombo();
         _ready = true;
         UpdateDownloadPathHint();
         UpdateSiteAndAccountUi();
+    }
+
+    private void SyncThemeCardsFromCombo()
+    {
+        var isDark = string.Equals(ThemeModeCombo.SelectedValue as string, AppTheme.Dark, StringComparison.OrdinalIgnoreCase);
+        DarkThemeCard.IsChecked = isDark;
+        LightThemeCard.IsChecked = !isDark;
+    }
+
+    private void ThemeCard_OnChecked(object sender, RoutedEventArgs e)
+    {
+        if (!_ready) return;
+        ThemeModeCombo.SelectedValue = ReferenceEquals(sender, DarkThemeCard) ? AppTheme.Dark : AppTheme.Light;
+    }
+
+    private void ThemeModeCombo_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_ready) SyncThemeCardsFromCombo();
     }
 
     private bool IsAccountMode => FavoritesAccountRadio.IsChecked == true;
@@ -201,10 +232,14 @@ public partial class SettingsDialog : Window
         _isBindingAccount = true;
         UpdateSiteAndAccountUi();
         SetFeedback(AccountFeedbackText, "正在绑定账号…");
+        _bindAccountCts?.Cancel();
+        _bindAccountCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _bindAccountCts = cts;
         try
         {
-            var identity = await _bindAccountAsync(email, password);
-            if (_closed) return;
+            var identity = await _bindAccountAsync(email, password).WaitAsync(cts.Token);
+            if (_closed || cts.IsCancellationRequested) return;
             _boundEmail = string.IsNullOrWhiteSpace(identity.Email) ? email : identity.Email;
             _boundUserId = identity.UserId;
             _boundUserName = identity.UserName;
@@ -214,12 +249,20 @@ public partial class SettingsDialog : Window
             AccountBindingChanged = true;
             SetFeedback(AccountFeedbackText, "账号已绑定。点击「保存设置」应用收藏来源。");
         }
+        catch (OperationCanceledException) when (_closed || cts.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             if (!_closed) SetFeedback(AccountFeedbackText, "绑定失败：" + ex.Message, isError: true);
         }
         finally
         {
+            if (ReferenceEquals(_bindAccountCts, cts))
+            {
+                _bindAccountCts = null;
+            }
+            cts.Dispose();
             _isBindingAccount = false;
             if (!_closed) UpdateSiteAndAccountUi();
         }
@@ -255,13 +298,12 @@ public partial class SettingsDialog : Window
 
     private void OpenReleaseButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (!Uri.TryCreate(_releaseUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-            !uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort || uri.UserInfo.Length != 0)
+        if (string.IsNullOrWhiteSpace(_releaseUrl) || !UpdateChecker.IsTrustedReleaseUrl(_releaseUrl))
         {
             SetFeedback(UpdateStatusText, "发布页地址无效。", isError: true);
             return;
         }
-        try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
+        try { Process.Start(new ProcessStartInfo(_releaseUrl) { UseShellExecute = true }); }
         catch (Exception ex) { SetFeedback(UpdateStatusText, "打开发布页失败：" + ex.Message, isError: true); }
     }
 

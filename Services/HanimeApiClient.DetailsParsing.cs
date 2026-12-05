@@ -211,9 +211,9 @@ public sealed partial class HanimeApiClient
 
         foreach (var item in itemNodes)
         {
-            var linkNode = FindLinkNode(item) ?? item.SelectSingleNode(".//a[@href or @data-href or @data-url]");
+            var linkNode = FindLinkNode(item) ?? item.SelectSingleNode(".//a[@href or @data-href or @data-url or @data-video-id or @data-id]");
             var href = ReadLinkValue(linkNode ?? item);
-            if (!TryExtractVideoId(item, href, out var videoId) ||
+            if (!TryExtractVideoId(linkNode ?? item, href, out var videoId) ||
                 string.Equals(videoId, currentVideoId, StringComparison.OrdinalIgnoreCase) ||
                 !seen.Add(videoId))
             {
@@ -286,17 +286,17 @@ public sealed partial class HanimeApiClient
 
         foreach (Match match in SourceRegex().Matches(html))
         {
-            AppendSource(sources, HttpUtility.HtmlDecode(match.Value));
+            AppendSource(sources, match.Value);
         }
 
         foreach (Match match in JsSourceRegex().Matches(html))
         {
-            AppendSource(sources, HttpUtility.HtmlDecode(match.Groups[1].Value));
+            AppendSource(sources, match.Groups[1].Value);
         }
 
         foreach (Match match in ScriptUrlRegex().Matches(html))
         {
-            AppendSource(sources, HttpUtility.HtmlDecode(match.Groups[1].Value));
+            AppendSource(sources, match.Groups[1].Value);
         }
     }
 
@@ -310,7 +310,7 @@ public sealed partial class HanimeApiClient
         {
             var dataUrl = node.GetAttributeValue("data-url", string.Empty);
             var quality = ParseQualityFromText(node.ParentNode?.InnerText ?? node.InnerText);
-            AppendSource(sources, HttpUtility.HtmlDecode(dataUrl), quality);
+            AppendSource(sources, dataUrl, quality);
         }
 
         var hrefNodes = doc.DocumentNode.SelectNodes("//a[@href]")?.ToList() ?? new List<HtmlNode>();
@@ -323,7 +323,7 @@ public sealed partial class HanimeApiClient
             }
 
             var quality = ParseQualityFromText(node.InnerText);
-            AppendSource(sources, HttpUtility.HtmlDecode(href), quality);
+            AppendSource(sources, href, quality);
         }
 
         var sourceNodes = doc.DocumentNode.SelectNodes("//video//source[@src]")?.ToList() ?? new List<HtmlNode>();
@@ -331,17 +331,17 @@ public sealed partial class HanimeApiClient
         {
             var src = node.GetAttributeValue("src", string.Empty);
             var quality = ParseQuality(node.GetAttributeValue("size", string.Empty));
-            AppendSource(sources, HttpUtility.HtmlDecode(src), quality, node.GetAttributeValue("type", string.Empty));
+            AppendSource(sources, src, quality, node.GetAttributeValue("type", string.Empty));
         }
 
         foreach (Match match in SourceRegex().Matches(downloadHtml))
         {
-            AppendSource(sources, HttpUtility.HtmlDecode(match.Value));
+            AppendSource(sources, match.Value);
         }
 
         foreach (Match match in DownloadUrlRegex().Matches(downloadHtml))
         {
-            AppendSource(sources, HttpUtility.HtmlDecode(match.Groups[1].Value));
+            AppendSource(sources, match.Groups[1].Value);
         }
     }
 
@@ -394,12 +394,26 @@ public sealed partial class HanimeApiClient
 
     private string NormalizeUrl(string src)
     {
-        if (src.StartsWith("//", StringComparison.OrdinalIgnoreCase))
+        var trimmed = (src ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(trimmed))
         {
-            return $"https:{src}";
+            return string.Empty;
         }
 
-        return src.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? src : $"{_siteBase}{src}";
+        if (trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return $"https:{trimmed}";
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) &&
+            (absolute.Scheme == Uri.UriSchemeHttps || absolute.Scheme == Uri.UriSchemeHttp))
+        {
+            return absolute.AbsoluteUri;
+        }
+
+        return Uri.TryCreate(_siteBaseUri, trimmed, out var resolved)
+            ? resolved.AbsoluteUri
+            : $"{_siteBase}/{trimmed.TrimStart('/')}";
     }
 
     private static string ExtractFirstMatch(string input, Regex regex)
@@ -426,13 +440,25 @@ public sealed partial class HanimeApiClient
             return string.Empty;
         }
 
-        var rawUrl = node.Name.Equals("meta", StringComparison.OrdinalIgnoreCase)
-            ? node.GetAttributeValue("content", string.Empty)
-            : node.GetAttributeValue("src",
-                node.GetAttributeValue("data-src",
-                node.GetAttributeValue("data-original",
-                node.GetAttributeValue("data-lazy-src", string.Empty))));
-        return string.IsNullOrWhiteSpace(rawUrl) ? string.Empty : NormalizeUrl(HttpUtility.HtmlDecode(rawUrl));
+        string rawUrl = string.Empty;
+        if (node.Name.Equals("meta", StringComparison.OrdinalIgnoreCase))
+        {
+            rawUrl = node.GetAttributeValue("content", string.Empty);
+        }
+        else
+        {
+            foreach (var attr in new[] { "src", "data-src", "data-original", "data-lazy-src" })
+            {
+                var candidate = node.GetAttributeValue(attr, string.Empty);
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    rawUrl = candidate;
+                    break;
+                }
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(rawUrl) ? string.Empty : NormalizeUrl(HttpUtility.HtmlDecode(rawUrl).Trim());
     }
 
     private static int? ParseQuality(string raw)

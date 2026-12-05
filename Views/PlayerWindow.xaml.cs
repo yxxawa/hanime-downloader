@@ -1,6 +1,8 @@
 ﻿using Hanime1Downloader.CSharp.Models;
+using Hanime1Downloader.CSharp.Services;
 using Microsoft.Web.WebView2.Core;
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Threading;
 
@@ -16,17 +18,32 @@ public partial class PlayerWindow : Window
     private static readonly Lazy<string> HlsScript = new(LoadHlsScript);
 
     private readonly AppSettings _settings;
+    private readonly Action? _onSettingsChanged;
     private readonly DispatcherTimer _positionSaveTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool _isBrowserReady;
     private bool _webResourceHandlerAttached;
+    private bool _webMessageHandlerAttached;
+    private bool _isFullscreen;
+    private bool _isClosed;
+    private bool _hasValidPlaybackState;
+    private double _lastKnownPosition;
+    private double _lastKnownDuration;
+    private double? _lastKnownVolume;
+    private WindowStyle _preFullscreenStyle = WindowStyle.SingleBorderWindow;
+    private WindowState _preFullscreenState = WindowState.Normal;
+    private ResizeMode _preFullscreenResizeMode = ResizeMode.CanResize;
+    private CancellationTokenSource? _copyFeedbackCts;
     private string _currentVideoUrl = string.Empty;
     private string _videoId = string.Empty;
     private string _referer = string.Empty;
 
-    public PlayerWindow(AppSettings settings)
+    public PlayerWindow(AppSettings settings, Action? onSettingsChanged = null)
     {
         _settings = settings;
+        _onSettingsChanged = onSettingsChanged;
         InitializeComponent();
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 34, MinimizeButton, MaximizeButton, CloseButton, MaximizeGlyph);
+        Browser.DefaultBackgroundColor = System.Drawing.Color.Black;
         _positionSaveTimer.Tick += (_, _) => _ = SavePlaybackPositionAsync();
         ShowActivated = true;
         Loaded += OnLoaded;
@@ -36,10 +53,22 @@ public partial class PlayerWindow : Window
 
     public async Task OpenAsync(string title, string videoUrl, string type, string? videoId = null)
     {
+        if (_isClosed)
+        {
+            return;
+        }
+
         Title = string.IsNullOrWhiteSpace(title) ? "播放" : $"播放 - {title}";
         TitleText.Text = string.IsNullOrWhiteSpace(title) ? "正在加载播放器..." : title;
+        var isHls = PlayerPageBuilder.IsHls(type, videoUrl);
+        FormatBadgeText.Text = isHls ? "HLS" : "MP4";
+        FormatBadge.Visibility = Visibility.Visible;
         _currentVideoUrl = videoUrl;
         _videoId = videoId ?? string.Empty;
+        _hasValidPlaybackState = false;
+        _lastKnownPosition = 0;
+        _lastKnownDuration = 0;
+        _lastKnownVolume = null;
         Show();
         Activate();
         Focus();
@@ -48,16 +77,44 @@ public partial class PlayerWindow : Window
         {
             Directory.CreateDirectory(WebViewUserDataFolder);
             var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: WebViewUserDataFolder);
+            if (_isClosed)
+            {
+                DisposeBrowserSafely();
+                return;
+            }
+
             await Browser.EnsureCoreWebView2Async(environment);
+            if (_isClosed || Browser.CoreWebView2 is null)
+            {
+                DisposeBrowserSafely();
+                return;
+            }
+
             Browser.CoreWebView2.Settings.AreDevToolsEnabled = false;
-            Browser.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
+            Browser.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            Browser.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            Browser.CoreWebView2.Settings.IsZoomControlEnabled = false;
+            Browser.CoreWebView2.ContainsFullScreenElementChanged += OnContainsFullScreenElementChanged;
             Browser.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             Browser.CoreWebView2.WebResourceRequested += OnWebResourceRequested;
             _webResourceHandlerAttached = true;
+            Browser.CoreWebView2.WebMessageReceived += OnPlayerWebMessageReceived;
+            _webMessageHandlerAttached = true;
             _isBrowserReady = true;
             // hls.min.js 只在文档创建时注入一次：旧实现每次播放都把 543KB 脚本 JSON 转义后塞进 HTML 再 eval。
             await Browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(HlsScript.Value);
-            _referer = $"https://{_settings.SiteHost.Trim().TrimEnd('/')}/";
+            if (_isClosed || Browser.CoreWebView2 is null)
+            {
+                DisposeBrowserSafely();
+                return;
+            }
+
+            _referer = $"https://{SiteSessionContext.NormalizeHost(_settings.SiteHost)}/";
+        }
+
+        if (_isClosed || Browser.CoreWebView2 is null)
+        {
+            return;
         }
 
         double? restoredPosition = null;
@@ -71,6 +128,102 @@ public partial class PlayerWindow : Window
         var page = PlayerPageBuilder.Build(title, videoUrl, type, restoredPosition, _settings.PlayerWindow.Volume);
         Browser.NavigateToString(page);
         TitleText.Text = string.IsNullOrWhiteSpace(title) ? "播放" : title;
+    }
+
+    private void OnPlayerWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var typeProp) ||
+                !string.Equals(typeProp.GetString(), "state", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (root.TryGetProperty("volume", out var volumeProp) && volumeProp.TryGetDouble(out var vol) && double.IsFinite(vol) && vol >= 0)
+            {
+                _lastKnownVolume = Math.Clamp(vol, 0d, 1d);
+                _settings.PlayerWindow.Volume = _lastKnownVolume.Value;
+            }
+
+            var readyState = root.TryGetProperty("readyState", out var readyProp) && readyProp.TryGetInt32(out var rs) ? rs : 0;
+            var seekApplied = !root.TryGetProperty("seekApplied", out var seekProp) || seekProp.GetBoolean();
+            if (readyState < 1 || !seekApplied)
+            {
+                return;
+            }
+
+            var pos = root.TryGetProperty("position", out var posProp) && posProp.TryGetDouble(out var p) && double.IsFinite(p) ? p : 0d;
+            var dur = root.TryGetProperty("duration", out var durProp) && durProp.TryGetDouble(out var d) && double.IsFinite(d) ? d : 0d;
+            _lastKnownPosition = pos;
+            _lastKnownDuration = dur;
+            _hasValidPlaybackState = true;
+            ApplyPlaybackPositionSnapshot(pos, dur, _lastKnownVolume);
+        }
+        catch
+        {
+            // 忽略异常消息，不影响播放。
+        }
+    }
+
+    private void OnContainsFullScreenElementChanged(object? sender, object e)
+    {
+        if (_isClosed || Browser.CoreWebView2 is null)
+        {
+            return;
+        }
+
+        var enterFullscreen = Browser.CoreWebView2.ContainsFullScreenElement;
+        if (enterFullscreen == _isFullscreen)
+        {
+            return;
+        }
+
+        _isFullscreen = enterFullscreen;
+        if (enterFullscreen)
+        {
+            _preFullscreenStyle = WindowStyle;
+            _preFullscreenState = WindowState == WindowState.Minimized ? WindowState.Normal : WindowState;
+            _preFullscreenResizeMode = ResizeMode;
+            HeaderBar.Visibility = Visibility.Collapsed;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStyle = WindowStyle.None;
+            // 若原本已最大化，先切 Normal 再最大化，才能覆盖任务栏进入真正全屏。
+            if (WindowState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+            WindowState = WindowState.Maximized;
+        }
+        else
+        {
+            // 若退出后需要恢复到最大化状态，先切 Normal 再恢复样式并重新最大化，
+            // 让 Win32 重新按工作区计算边界，避免窗口卡在覆盖任务栏的状态。
+            if (_preFullscreenState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            WindowStyle = _preFullscreenStyle;
+            ResizeMode = _preFullscreenResizeMode;
+            WindowState = _preFullscreenState;
+            RootLayout.Margin = _preFullscreenState == WindowState.Maximized ? new Thickness(7) : new Thickness(0);
+            HeaderBar.Visibility = Visibility.Visible;
+            CustomWindowChrome.ReapplyNativeFrame(this);
+        }
+    }
+
+    private void PinButton_OnChanged(object sender, RoutedEventArgs e)
+    {
+        Topmost = PinButton.IsChecked == true;
+        PinButtonLabel.Text = Topmost ? "已置顶" : "置顶";
     }
 
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
@@ -118,8 +271,8 @@ public partial class PlayerWindow : Window
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         var state = _settings.PlayerWindow;
-        Width = state.Width > MinWidth ? state.Width : Width;
-        Height = state.Height > MinHeight ? state.Height : Height;
+        Width = double.IsFinite(state.Width) && state.Width > MinWidth ? state.Width : Width;
+        Height = double.IsFinite(state.Height) && state.Height > MinHeight ? state.Height : Height;
         // 恢复位置前做屏幕边界校验：显示器变更后不在可见范围则保持居中。
         if (state.Left.HasValue && state.Top.HasValue && double.IsFinite(state.Left.Value) && double.IsFinite(state.Top.Value))
         {
@@ -135,36 +288,60 @@ public partial class PlayerWindow : Window
                 WindowStartupLocation = WindowStartupLocation.Manual;
             }
         }
-        WindowState = state.WindowState;
-        // 播放中定时快照进度：关闭瞬间的脚本读取可能与 StopPlayback 竞争，
-        // 有定时快照后最多只丢 5 秒，且每个视频各记各的。
+
+        // ShowInTaskbar="False" 下绝不恢复 Minimized，防止新打开的播放器直接隐身。
+        WindowState = state.WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
         _positionSaveTimer.Start();
     }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        _isClosed = true;
         _positionSaveTimer.Stop();
+        _copyFeedbackCts?.Cancel();
+        _copyFeedbackCts?.Dispose();
+        _copyFeedbackCts = null;
+
         var state = _settings.PlayerWindow;
-        state.WindowState = Enum.IsDefined(WindowState) ? WindowState : WindowState.Normal;
+        var effectiveState = _isFullscreen ? _preFullscreenState : WindowState;
+        // 不持久化 Minimized，避免无任务栏图标窗口下次启动直接隐藏。
+        state.WindowState = effectiveState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
 
-        var width = WindowState == WindowState.Normal ? Width : RestoreBounds.Width;
-        var height = WindowState == WindowState.Normal ? Height : RestoreBounds.Height;
-        var left = WindowState == WindowState.Normal ? Left : RestoreBounds.Left;
-        var top = WindowState == WindowState.Normal ? Top : RestoreBounds.Top;
+        var width = effectiveState == WindowState.Normal && !_isFullscreen ? Width : RestoreBounds.Width;
+        var height = effectiveState == WindowState.Normal && !_isFullscreen ? Height : RestoreBounds.Height;
+        var left = effectiveState == WindowState.Normal && !_isFullscreen ? Left : RestoreBounds.Left;
+        var top = effectiveState == WindowState.Normal && !_isFullscreen ? Top : RestoreBounds.Top;
 
-        state.Width = double.IsFinite(width) && width > 0 ? width : 920;
-        state.Height = double.IsFinite(height) && height > 0 ? height : 620;
+        state.Width = double.IsFinite(width) && width > 0 ? width : 980;
+        state.Height = double.IsFinite(height) && height > 0 ? height : 640;
         state.Left = double.IsFinite(left) ? left : null;
         state.Top = double.IsFinite(top) ? top : null;
 
-        _ = SavePlaybackPositionAsync();
+        // 同步写入最新已知播放进度与音量（避免异步脚本与 StopPlayback/Dispose 竞争导致误清空进度）。
+        if (_hasValidPlaybackState)
+        {
+            ApplyPlaybackPositionSnapshot(_lastKnownPosition, _lastKnownDuration, _lastKnownVolume);
+        }
+        else if (_lastKnownVolume.HasValue)
+        {
+            state.Volume = _lastKnownVolume.Value;
+        }
+
+        try
+        {
+            _onSettingsChanged?.Invoke();
+        }
+        catch
+        {
+        }
+
         StopPlayback();
     }
 
-    /// <summary>从播放页取回播放位置与音量（fire-and-forget，尽量保存）。</summary>
+    /// <summary>兜底定时取回播放位置与音量（仅在视频元数据已就绪且续播跳转完成后写入，绝不因加载慢而误删断点）。</summary>
     private async Task SavePlaybackPositionAsync()
     {
-        if (!_isBrowserReady || Browser.CoreWebView2 is null)
+        if (_isClosed || !_isBrowserReady || Browser.CoreWebView2 is null)
         {
             return;
         }
@@ -172,43 +349,69 @@ public partial class PlayerWindow : Window
         try
         {
             var result = await Browser.CoreWebView2.ExecuteScriptAsync(
-                "JSON.stringify({ position: document.querySelector('video') ? document.querySelector('video').currentTime || 0 : 0, duration: document.querySelector('video') ? document.querySelector('video').duration || 0 : 0, volume: document.querySelector('video') ? document.querySelector('video').volume : null })");
-            if (string.IsNullOrWhiteSpace(result))
+                "JSON.stringify((() => { const v = document.querySelector('video'); return { hasVideo: !!v, readyState: v ? v.readyState : 0, seekApplied: window.__hanimeSeekApplied !== false, position: v ? (v.currentTime || 0) : 0, duration: v ? (v.duration || 0) : 0, volume: v ? v.volume : null }; })())");
+            if (_isClosed || string.IsNullOrWhiteSpace(result))
             {
                 return;
             }
 
             var payload = result.Trim('"').Replace("\\\"", "\"");
-            var doc = System.Text.Json.JsonDocument.Parse(payload);
-            var state = _settings.PlayerWindow;
-            var seconds = doc.RootElement.TryGetProperty("position", out var position) && position.TryGetDouble(out var parsedPosition)
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            double? vol = root.TryGetProperty("volume", out var volume) && volume.TryGetDouble(out var parsedVol) && double.IsFinite(parsedVol) && parsedVol >= 0
+                ? Math.Clamp(parsedVol, 0d, 1d)
+                : null;
+            if (vol.HasValue)
+            {
+                _lastKnownVolume = vol.Value;
+                _settings.PlayerWindow.Volume = vol.Value;
+            }
+
+            var hasVideo = root.TryGetProperty("hasVideo", out var hasProp) && hasProp.GetBoolean();
+            var readyState = root.TryGetProperty("readyState", out var readyProp) && readyProp.TryGetInt32(out var rs) ? rs : 0;
+            var seekApplied = !root.TryGetProperty("seekApplied", out var seekProp) || seekProp.GetBoolean();
+            if (!hasVideo || readyState < 1 || !seekApplied)
+            {
+                return;
+            }
+
+            var seconds = root.TryGetProperty("position", out var position) && position.TryGetDouble(out var parsedPosition) && double.IsFinite(parsedPosition)
                 ? parsedPosition
                 : 0d;
-            var duration = doc.RootElement.TryGetProperty("duration", out var durationElement) && durationElement.TryGetDouble(out var parsedDuration)
+            var duration = root.TryGetProperty("duration", out var durationElement) && durationElement.TryGetDouble(out var parsedDuration) && double.IsFinite(parsedDuration)
                 ? parsedDuration
                 : 0d;
 
-            if (!string.IsNullOrWhiteSpace(_videoId))
-            {
-                // 播到接近结尾视为已看完：移除记录，下次从头播放。
-                if (seconds > 3 && (duration <= 0 || seconds < duration - 10))
-                {
-                    state.PlaybackPositions[_videoId] = seconds;
-                    TrimPlaybackPositions(state);
-                }
-                else
-                {
-                    state.PlaybackPositions.Remove(_videoId);
-                }
-            }
-
-            if (doc.RootElement.TryGetProperty("volume", out var volume) && volume.TryGetDouble(out var vol) && vol >= 0)
-            {
-                state.Volume = vol;
-            }
+            _lastKnownPosition = seconds;
+            _lastKnownDuration = duration;
+            _hasValidPlaybackState = true;
+            ApplyPlaybackPositionSnapshot(seconds, duration, vol);
         }
         catch
         {
+        }
+    }
+
+    private void ApplyPlaybackPositionSnapshot(double seconds, double duration, double? volume)
+    {
+        var state = _settings.PlayerWindow;
+        if (!string.IsNullOrWhiteSpace(_videoId))
+        {
+            // 播到接近结尾视为已看完：移除记录，下次从头播放；只有 duration 有效或进度 > 3s 时才更新。
+            if (seconds > 3 && (duration <= 0 || seconds < duration - 10))
+            {
+                state.PlaybackPositions[_videoId] = seconds;
+                TrimPlaybackPositions(state);
+            }
+            else if (duration > 0 && seconds >= duration - 10)
+            {
+                state.PlaybackPositions.Remove(_videoId);
+            }
+        }
+
+        if (volume is >= 0 and <= 1)
+        {
+            state.Volume = volume.Value;
         }
     }
 
@@ -230,23 +433,41 @@ public partial class PlayerWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
-        if (!_isBrowserReady)
-        {
-            return;
-        }
+        _isClosed = true;
+        DisposeBrowserSafely();
+    }
 
+    private void DisposeBrowserSafely()
+    {
         try
         {
-            if (_webResourceHandlerAttached)
+            if (Browser.CoreWebView2 is not null)
             {
-                Browser.CoreWebView2.WebResourceRequested -= OnWebResourceRequested;
-                _webResourceHandlerAttached = false;
+                Browser.CoreWebView2.ContainsFullScreenElementChanged -= OnContainsFullScreenElementChanged;
+                if (_webResourceHandlerAttached)
+                {
+                    Browser.CoreWebView2.WebResourceRequested -= OnWebResourceRequested;
+                    _webResourceHandlerAttached = false;
+                }
+                if (_webMessageHandlerAttached)
+                {
+                    Browser.CoreWebView2.WebMessageReceived -= OnPlayerWebMessageReceived;
+                    _webMessageHandlerAttached = false;
+                }
             }
-            Browser.Dispose();
         }
         catch
         {
         }
+
+        try
+        {
+            Browser?.Dispose();
+        }
+        catch
+        {
+        }
+        _isBrowserReady = false;
     }
 
     private void StopPlayback()
@@ -274,24 +495,43 @@ public partial class PlayerWindow : Window
 
     private async void CopyLinkButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(_currentVideoUrl))
+        var url = _currentVideoUrl;
+        if (string.IsNullOrWhiteSpace(url) || _isClosed)
         {
             return;
         }
 
-        // 剪贴板可能被其他进程短暂占用，重试几次。
-        for (var attempt = 0; attempt < 10; attempt++)
+        _copyFeedbackCts?.Cancel();
+        _copyFeedbackCts?.Dispose();
+        _copyFeedbackCts = new CancellationTokenSource();
+        var token = _copyFeedbackCts.Token;
+
+        bool copied;
+        try
         {
-            try
+            copied = await ClipboardHelper.TrySetTextAsync(url, token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_isClosed || token.IsCancellationRequested || !copied)
+        {
+            return;
+        }
+
+        CopyLinkLabel.Text = "已复制";
+        try
+        {
+            await Task.Delay(1600, token);
+            if (!_isClosed)
             {
-                Clipboard.SetDataObject(_currentVideoUrl, true);
-                return;
+                CopyLinkLabel.Text = "复制链接";
             }
-            catch
-            {
-                await Task.Delay(10);
-            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 }
-

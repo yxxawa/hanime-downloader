@@ -40,24 +40,25 @@ public sealed class HanimeAccountService
         {
             var current = await GetCurrentAccountAsync(cancellationToken)
                 ?? throw new InvalidOperationException("账号登录状态已失效，请在设置中重新输入密码登录。");
-            return await ValidateAccountEmailAsync(current, email, cancellationToken);
+            return await ValidateAccountEmailAsync(current, email, requireEmailMatch: false, cancellationToken);
+        }
+
+        // 若浏览器当前已登录其他账号，先退出旧会话再执行新账号登录，避免被 guest 中间件重定向回旧账号。
+        var existingAccount = await GetCurrentAccountAsync(cancellationToken);
+        if (existingAccount is not null)
+        {
+            await LogoutCurrentSessionAsync(cancellationToken);
         }
 
         var loginPage = await GetHtmlAsync("login", cancellationToken);
         var token = ExtractHiddenToken(loginPage.Html);
         if (string.IsNullOrWhiteSpace(token))
         {
-            var alreadyLoggedIn = await GetCurrentAccountAsync(cancellationToken);
-            if (alreadyLoggedIn is not null)
-            {
-                return await ValidateAccountEmailAsync(alreadyLoggedIn, email, cancellationToken);
-            }
-
-            throw new InvalidOperationException("登录页中未找到 _token，可能被 Cloudflare 或站点改版拦截。");
+            throw new InvalidOperationException("登录页中未找到 _token，可能被 Cloudflare 拦截或原账号尚未完全退出。");
         }
 
-        _csrfToken = token;
-        var postResult = await _browserWindow.PostFormInPageAsync(
+        // 通过隔离的 HttpClient 提交登录凭据，避免明文账号密码注入 WebView2 页面 DOM/JS 上下文。
+        var postResult = await _browserWindow.PostFormDirectAsync(
             "login",
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -68,9 +69,22 @@ public sealed class HanimeAccountService
             token,
             cancellationToken);
 
+        // 登录成功后站点会刷新 Session 与 CSRF，必须清空登录前的游客 Token。
+        Volatile.Write(ref _csrfToken, string.Empty);
+
         if (postResult is null)
         {
             throw new InvalidOperationException("登录请求未能通过浏览器会话提交，请先完成站点验证后重试。");
+        }
+
+        if (postResult.Challenge is { } loginChallenge)
+        {
+            throw CloudflareDetection.ConfirmedChallenge(new Uri(_siteBaseUri, "login").AbsoluteUri, loginChallenge);
+        }
+
+        if (CloudflareDetection.IsBlockedResponse(postResult))
+        {
+            throw new CloudflareChallengeException("登录请求被 Cloudflare 拦截，请先完成站点验证。", new Uri(_siteBaseUri, "login").AbsoluteUri);
         }
 
         if (postResult.Status >= 400)
@@ -81,7 +95,7 @@ public sealed class HanimeAccountService
         var identity = await GetCurrentAccountAsync(cancellationToken);
         if (identity is not null)
         {
-            return await ValidateAccountEmailAsync(identity, email, cancellationToken);
+            return await ValidateAccountEmailAsync(identity, email, requireEmailMatch: true, cancellationToken);
         }
 
         var message = ExtractFormError(postResult.Html);
@@ -94,9 +108,38 @@ public sealed class HanimeAccountService
             : message);
     }
 
+    private async Task LogoutCurrentSessionAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var home = await GetHtmlAsync(string.Empty, cancellationToken);
+            var logoutToken = ExtractHiddenToken(home.Html);
+            if (!string.IsNullOrWhiteSpace(logoutToken))
+            {
+                await PostWithRecoveryAsync(
+                    "logout",
+                    new Dictionary<string, string>(StringComparer.Ordinal) { ["_token"] = logoutToken },
+                    logoutToken,
+                    cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // 退出请求失败时继续清理非 cf_clearance 的认证 Cookie。
+        }
+
+        Volatile.Write(ref _csrfToken, string.Empty);
+        await _browserWindow.ClearAuthCookiesKeepClearanceAsync(cancellationToken);
+    }
+
     private async Task<HanimeAccountIdentity> ValidateAccountEmailAsync(
         HanimeAccountIdentity identity,
         string expectedEmail,
+        bool requireEmailMatch,
         CancellationToken cancellationToken)
     {
         var accountPage = await GetHtmlAsync($"user/{identity.UserId}/edit", cancellationToken);
@@ -106,7 +149,12 @@ public sealed class HanimeAccountService
         if (!string.IsNullOrWhiteSpace(actualEmail) &&
             !actualEmail.Equals(expectedEmail.Trim(), StringComparison.OrdinalIgnoreCase))
         {
-            AppLogger.Info("favorites-account", $"账号邮箱已按站点实际值校正: settings={expectedEmail.Trim()}, actual={actualEmail}");
+            if (requireEmailMatch)
+            {
+                throw new InvalidOperationException("当前登录账号与输入邮箱不一致，请核对账号和密码后重试。");
+            }
+
+            AppLogger.Info("favorites-account", "账号邮箱已按站点实际登录态校正。");
             return identity with { Email = actualEmail };
         }
 
@@ -135,6 +183,12 @@ public sealed class HanimeAccountService
         {
             cancellationToken.ThrowIfCancellationRequested();
             var response = await GetHtmlAsync($"user/{userId}/likes?page={page}", cancellationToken);
+            if (Uri.TryCreate(response.Url, UriKind.Absolute, out var likesFinalUri) &&
+                likesFinalUri.AbsolutePath.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("账号登录状态已失效，请重新绑定账号。");
+            }
+
             if (response.Status >= 400)
             {
                 throw new InvalidOperationException($"读取账号收藏夹失败，HTTP {response.Status}。");
@@ -143,7 +197,7 @@ public sealed class HanimeAccountService
             var pageToken = ExtractHiddenToken(response.Html);
             if (!string.IsNullOrWhiteSpace(pageToken))
             {
-                _csrfToken = pageToken;
+                Volatile.Write(ref _csrfToken, pageToken);
             }
 
             if (page == 1)
@@ -180,68 +234,110 @@ public sealed class HanimeAccountService
             throw new InvalidOperationException("收藏视频缺少视频 ID 或账号用户 ID。");
         }
 
-        var token = await GetCsrfTokenAsync(cancellationToken);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var token = await GetCsrfTokenAsync(cancellationToken);
 
-        // Han1meViewer 的接口约定：like-status=1 表示取消收藏，空字符串表示收藏。
-        var result = await _browserWindow.PostFormInPageAsync(
-            "like",
-            new Dictionary<string, string>(StringComparer.Ordinal)
+            // Han1meViewer 的接口约定：like-status=1 表示取消收藏，空字符串表示收藏。
+            var result = await PostWithRecoveryAsync(
+                "like",
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["like-foreign-id"] = videoId,
+                    ["like-status"] = shouldBeFavorite ? string.Empty : "1",
+                    ["_token"] = token,
+                    ["like-user-id"] = userId,
+                    ["like-is-positive"] = "1"
+                },
+                token,
+                cancellationToken);
+
+            if (result is null)
             {
-                ["like-foreign-id"] = videoId,
-                ["like-status"] = shouldBeFavorite ? string.Empty : "1",
-                ["_token"] = token,
-                ["like-user-id"] = userId,
-                ["like-is-positive"] = "1"
-            },
-            token,
-            cancellationToken);
+                throw new InvalidOperationException("收藏接口请求未能通过浏览器会话提交。");
+            }
 
-        if (result is null)
-        {
-            throw new InvalidOperationException("收藏接口请求未能通过浏览器会话提交。");
+            var likeUrl = new Uri(_siteBaseUri, "like").AbsoluteUri;
+            if (result.Challenge is { } challenge)
+            {
+                throw CloudflareDetection.ConfirmedChallenge(likeUrl, challenge);
+            }
+
+            if (CloudflareDetection.IsBlockedResponse(result))
+            {
+                Volatile.Write(ref _csrfToken, string.Empty);
+                throw new CloudflareChallengeException("收藏接口被 Cloudflare 挑战拦截，请先完成站点验证。", likeUrl);
+            }
+
+            if (Uri.TryCreate(result.Url, UriKind.Absolute, out var finalUri) &&
+                finalUri.AbsolutePath.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+            {
+                Volatile.Write(ref _csrfToken, string.Empty);
+                throw new InvalidOperationException("账号登录状态已失效，请重新绑定账号。");
+            }
+
+            if (result.Status >= 200 && result.Status < 300)
+            {
+                // Han1meViewer 只判断 HTTP 成功，不要求响应体为 {"success":true}。
+                AppLogger.Info("favorites-account", $"收藏接口成功: video={videoId}, favorite={shouldBeFavorite}, status={result.Status}");
+                return true;
+            }
+
+            if (result.Status == 419 && attempt == 0)
+            {
+                // CSRF 过期时刷新 Token 自动重试一次。
+                Volatile.Write(ref _csrfToken, string.Empty);
+                continue;
+            }
+
+            if (result.Status is 401 or 419)
+            {
+                Volatile.Write(ref _csrfToken, string.Empty);
+            }
+
+            throw new InvalidOperationException($"收藏接口请求失败，HTTP {result.Status}。");
         }
 
-        if (CloudflareDetection.IsChallengePage(result.Html, result.Title))
+        throw new InvalidOperationException("收藏接口请求失败，CSRF 令牌刷新后仍未通过。");
+    }
+
+    private async Task<BrowserFetchResult?> PostWithRecoveryAsync(
+        string relativeUrl,
+        IReadOnlyDictionary<string, string> formFields,
+        string? csrfToken,
+        CancellationToken cancellationToken)
+    {
+        var result = await _browserWindow.PostFormInPageAsync(relativeUrl, formFields, csrfToken, cancellationToken);
+        if (result is not null)
         {
-            throw new InvalidOperationException("收藏接口被 Cloudflare 挑战页拦截，请先完成站点验证。");
+            return result;
         }
 
-        if (Uri.TryCreate(result.Url, UriKind.Absolute, out var finalUri) &&
-            finalUri.AbsolutePath.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+        if (await _browserWindow.TryRecoverPageContextAsync(cancellationToken))
         {
-            throw new InvalidOperationException("账号登录状态已失效，请重新绑定账号。");
+            return await _browserWindow.PostFormInPageAsync(relativeUrl, formFields, csrfToken, cancellationToken);
         }
 
-        if (result.Status >= 200 && result.Status < 300)
-        {
-            // Han1meViewer 只判断 HTTP 成功，不要求响应体为 {"success":true}。
-            AppLogger.Info("favorites-account", $"收藏接口成功: video={videoId}, favorite={shouldBeFavorite}, status={result.Status}");
-            return true;
-        }
-
-        if (result.Status is 401 or 403 or 419)
-        {
-            _csrfToken = string.Empty;
-        }
-
-        throw new InvalidOperationException($"收藏接口请求失败，HTTP {result.Status}。");
+        return null;
     }
 
     private async Task<string> GetCsrfTokenAsync(CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrWhiteSpace(_csrfToken))
+        var cached = Volatile.Read(ref _csrfToken);
+        if (!string.IsNullOrWhiteSpace(cached))
         {
-            return _csrfToken;
+            return cached;
         }
 
         var home = await GetHtmlAsync(string.Empty, cancellationToken);
-        _csrfToken = ExtractHiddenToken(home.Html);
-        if (string.IsNullOrWhiteSpace(_csrfToken))
+        var fresh = ExtractHiddenToken(home.Html);
+        if (string.IsNullOrWhiteSpace(fresh))
         {
             throw new InvalidOperationException("未能获取账号 CSRF Token，请重新绑定账号。");
         }
 
-        return _csrfToken;
+        Volatile.Write(ref _csrfToken, fresh);
+        return fresh;
     }
     private async Task<BrowserFetchResult> GetHtmlAsync(string relativeUrl, CancellationToken cancellationToken)
     {

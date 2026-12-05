@@ -25,6 +25,18 @@ namespace Hanime1Downloader.CSharp;
 
 public partial class MainWindow
 {
+    private int _searchRequestVersion;
+    private CancellationTokenSource? _searchCancellation;
+
+    private void CancelPendingSearch()
+    {
+        Interlocked.Increment(ref _searchRequestVersion);
+        var cts = Interlocked.Exchange(ref _searchCancellation, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
 
     /// <summary>按当前站点 + 自定义站点动态构建 watch 链接正则（修复：自定义站点粘贴链接失效）。</summary>
     private Regex BuildVideoLinkRegex()
@@ -111,6 +123,14 @@ public partial class MainWindow
         ShowSearchHistoryPopup();
     }
 
+    private void SearchBox_OnTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SearchBox.IsKeyboardFocusWithin)
+        {
+            ShowSearchHistoryPopup();
+        }
+    }
+
     private void SearchBox_OnLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
     {
         // 延迟关闭，让点击历史项先于失焦处理。
@@ -125,13 +145,23 @@ public partial class MainWindow
 
     private void ShowSearchHistoryPopup()
     {
-        if (_settings.SearchHistory.Count == 0 || string.IsNullOrWhiteSpace(SearchBox.Text))
+        if (_settings.SearchHistory.Count == 0)
         {
             CloseSearchHistoryPopup();
             return;
         }
 
-        SearchHistoryList.ItemsSource = _settings.SearchHistory.ToList();
+        var filter = SearchBox.Text?.Trim() ?? string.Empty;
+        var items = string.IsNullOrEmpty(filter)
+            ? _settings.SearchHistory.ToList()
+            : _settings.SearchHistory.Where(item => item.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (items.Count == 0)
+        {
+            CloseSearchHistoryPopup();
+            return;
+        }
+
+        SearchHistoryList.ItemsSource = items;
         SearchHistoryPopup.PlacementTarget = SearchBox;
         SearchHistoryPopup.IsOpen = true;
     }
@@ -143,7 +173,9 @@ public partial class MainWindow
 
     private void SearchHistoryItem_OnMouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (SearchHistoryList.SelectedItem is string keyword)
+        var keyword = GetListBoxItemAt(SearchHistoryList, e.GetPosition(SearchHistoryList))?.DataContext as string
+            ?? SearchHistoryList.SelectedItem as string;
+        if (!string.IsNullOrWhiteSpace(keyword))
         {
             SearchBox.Text = keyword;
             CloseSearchHistoryPopup();
@@ -153,11 +185,14 @@ public partial class MainWindow
 
     private void SearchHistoryItem_OnMouseRightButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (SearchHistoryList.SelectedItem is string keyword)
+        var keyword = GetListBoxItemAt(SearchHistoryList, e.GetPosition(SearchHistoryList))?.DataContext as string
+            ?? SearchHistoryList.SelectedItem as string;
+        if (!string.IsNullOrWhiteSpace(keyword))
         {
-            _settings.SearchHistory.Remove(keyword);
+            _settings.SearchHistory.RemoveAll(item => string.Equals(item, keyword, StringComparison.OrdinalIgnoreCase));
             SaveSettings();
-            SearchHistoryList.ItemsSource = _settings.SearchHistory.ToList();
+            ShowSearchHistoryPopup();
+            e.Handled = true;
         }
     }
 
@@ -214,7 +249,7 @@ public partial class MainWindow
 
     private async void FirstPageButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_currentPage <= 1)
+        if (_isSearching || _currentPage <= 1)
         {
             return;
         }
@@ -231,7 +266,7 @@ public partial class MainWindow
 
     private async void PreviousPageButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_currentPage <= 1)
+        if (_isSearching || _currentPage <= 1)
         {
             return;
         }
@@ -248,7 +283,7 @@ public partial class MainWindow
 
     private async void PageNumberButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button button || button.Tag is not int page || page == _currentPage)
+        if (_isSearching || sender is not Button button || button.Tag is not int page || page == _currentPage)
         {
             return;
         }
@@ -265,7 +300,7 @@ public partial class MainWindow
 
     private async void NextPageButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_currentPage >= _totalPages)
+        if (_isSearching || _currentPage >= _totalPages)
         {
             return;
         }
@@ -282,7 +317,7 @@ public partial class MainWindow
 
     private async void LastPageButton_OnClick(object sender, RoutedEventArgs e)
     {
-        if (_currentPage >= _totalPages)
+        if (_isSearching || _currentPage >= _totalPages)
         {
             return;
         }
@@ -297,19 +332,42 @@ public partial class MainWindow
         }
     }
 
+    private void SetPageNavigationEnabled(bool enabled)
+    {
+        FirstPageButton.IsEnabled = enabled;
+        PreviousPageButton.IsEnabled = enabled;
+        NextPageButton.IsEnabled = enabled;
+        LastPageButton.IsEnabled = enabled;
+        PageButton1.IsEnabled = enabled;
+        PageButton2.IsEnabled = enabled;
+        PageButton3.IsEnabled = enabled;
+        PageButton4.IsEnabled = enabled;
+        PageButton5.IsEnabled = enabled;
+    }
+
     private async Task SearchAsync(int page, bool isRetry = false)
     {
+        var searchCts = new CancellationTokenSource();
+        var previousCts = Interlocked.Exchange(ref _searchCancellation, searchCts);
+        if (previousCts is not null)
+        {
+            try { previousCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        var requestVersion = Interlocked.Increment(ref _searchRequestVersion);
+
         _isSearching = true;
         SearchButton.IsEnabled = false;
-        PreviousPageButton.IsEnabled = false;
-        NextPageButton.IsEnabled = false;
+        SetPageNavigationEnabled(false);
         ResetDetailsView("正在搜索，等待选择视频...");
         CancelPendingDetailsLoad();
 
         try
         {
-            await StopBackgroundSessionWorkAsync();
-            if (_isWindowClosing) return;
+            await StopBackgroundSessionWorkAsync(searchCts.Token);
+            if (_isWindowClosing || searchCts.IsCancellationRequested || requestVersion != Volatile.Read(ref _searchRequestVersion))
+            {
+                return;
+            }
             if (_apiClient is null) InitSessionWithoutCf();
             var apiClient = _apiClient;
             if (apiClient is null)
@@ -320,7 +378,15 @@ public partial class MainWindow
 
             StatusText.Text = page == 1 ? "正在搜索..." : $"正在加载第 {page} 页...";
             LogInfo("search", page == 1 ? $"开始搜索: {_currentSearchKeyword}" : $"加载搜索页: {_currentSearchKeyword} / 第 {page} 页");
-            var searchPage = await apiClient.SearchAsync(_currentSearchKeyword, page, _searchFilters);
+            var searchPage = await apiClient.SearchAsync(_currentSearchKeyword, page, _searchFilters, searchCts.Token);
+            if (_isWindowClosing ||
+                searchCts.IsCancellationRequested ||
+                requestVersion != Volatile.Read(ref _searchRequestVersion) ||
+                !ReferenceEquals(_apiClient, apiClient))
+            {
+                return;
+            }
+
             _currentDetailsVideoId = null;
             // 一次性替换集合，避免逐条 Add 触发 N 次 CollectionChanged。
             _searchResults = new ObservableCollection<VideoSummary>(searchPage.Results);
@@ -338,9 +404,34 @@ public partial class MainWindow
                 : $"搜索完成，第 {_currentPage} 页，共 {searchPage.Results.Count} 条结果。";
             LogInfo("search", $"搜索完成: {_currentSearchKeyword} / 第 {_currentPage} 页 / {searchPage.Results.Count} 条");
         }
+        catch (OperationCanceledException) when (searchCts.IsCancellationRequested || _isWindowClosing)
+        {
+        }
+        catch (Exception) when (searchCts.IsCancellationRequested || _isWindowClosing)
+        {
+        }
         catch (Exception ex) when (IsCloudflareSessionError(ex))
         {
-            var restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", failure: ex);
+            if (_isWindowClosing || searchCts.IsCancellationRequested || requestVersion != Volatile.Read(ref _searchRequestVersion))
+            {
+                return;
+            }
+
+            bool restored;
+            try
+            {
+                restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", searchCts.Token, failure: ex);
+            }
+            catch (OperationCanceledException) when (searchCts.IsCancellationRequested || _isWindowClosing)
+            {
+                return;
+            }
+
+            if (_isWindowClosing || searchCts.IsCancellationRequested || requestVersion != Volatile.Read(ref _searchRequestVersion))
+            {
+                return;
+            }
+
             if (restored && !isRetry)
             {
                 await SearchAsync(page, isRetry: true);
@@ -351,6 +442,11 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
+            if (_isWindowClosing || searchCts.IsCancellationRequested || requestVersion != Volatile.Read(ref _searchRequestVersion))
+            {
+                return;
+            }
+
             _searchResults.Clear();
             // ParseSearchResult 的"未解析到结果"消息以固定前缀开头；其他异常显示真实消息（不再靠长度启发式误伤）。
             var isParseEmpty = ex is InvalidOperationException && ex.Message.StartsWith("搜索页已打开", StringComparison.OrdinalIgnoreCase);
@@ -359,9 +455,16 @@ public partial class MainWindow
         }
         finally
         {
-            _isSearching = false;
-            SearchButton.IsEnabled = true;
-            UpdatePageNavigationUi();
+            Interlocked.CompareExchange(ref _searchCancellation, null, searchCts);
+            if (!_isWindowClosing &&
+                (requestVersion == Volatile.Read(ref _searchRequestVersion) || Volatile.Read(ref _searchCancellation) is null))
+            {
+                _isSearching = false;
+                SearchButton.IsEnabled = true;
+                UpdatePageNavigationUi();
+            }
+
+            searchCts.Dispose();
         }
     }
 
@@ -396,7 +499,7 @@ public partial class MainWindow
             button.Tag = page;
             button.Content = page.ToString();
             button.IsEnabled = page != _currentPage;
-            button.Style = (Style)FindResource(page == _currentPage ? "PrimaryActionButtonStyle" : "SecondaryActionButtonStyle");
+            button.Style = (Style)FindResource(page == _currentPage ? "ActivePageNumberButtonStyle" : "PageNumberButtonStyle");
         }
     }
 

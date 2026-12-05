@@ -124,6 +124,8 @@ public partial class MainWindow
     private void CancelSessionOperations()
     {
         CancelBackgroundSessionWork();
+        CancelPendingSearch();
+        CancelPendingAccountSync();
         var verification = _sessionVerification;
         _sessionVerification = null;
         verification?.Cancellation.Cancel();
@@ -174,6 +176,7 @@ public partial class MainWindow
         _appState.BrowserVersion = browserVersion;
         ReplaceHttpSession(cookies, browserVersion);
         _videoDetailsCache.Clear();
+        _videoDetailsCacheOrder.Clear();
         _videoDetailsInFlight.Clear();
         return true;
     }
@@ -283,63 +286,9 @@ public partial class MainWindow
         }
     }
 
-    private async Task RefreshQueueUrlsAfterSessionRestoreAsync()
-    {
-        try { await RefreshQueueUrlsAfterSessionRestoreCoreAsync(); }
-        catch (Exception ex) { LogError("queue", "会话恢复后后台刷新队列失败", ex); }
-    }
-
-    private async Task RefreshQueueUrlsAfterSessionRestoreCoreAsync()
-    {
-        if (_apiClient is null)
-        {
-            return;
-        }
-
-        var itemsToRefresh = _downloadQueue.Where(item => !string.IsNullOrWhiteSpace(item.VideoId)).ToList();
-        if (itemsToRefresh.Count == 0)
-        {
-            return;
-        }
-
-        var distinctItems = itemsToRefresh
-            .Where(item => !item.IsDownloading)
-            .GroupBy(item => item.VideoId, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToList();
-
-        LogInfo("queue", $"正在为 {distinctItems.Count} 个队列项重新获取下载链接...");
-        var refreshed = 0;
-        var refreshGate = new SemaphoreSlim(2);
-        var tasks = distinctItems.Select(async item =>
-        {
-            await refreshGate.WaitAsync();
-            try
-            {
-                var match = await ResolveQueueItemSourceAsync(item, backgroundRefresh: true);
-                if (match is not null)
-                {
-                    Interlocked.Increment(ref refreshed);
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError("queue", $"会话恢复后刷新队列链接失败: videoId={item.VideoId}", ex);
-            }
-            finally
-            {
-                refreshGate.Release();
-            }
-        }).ToArray();
-        await Task.WhenAll(tasks);
-
-        await TrySaveDownloadQueueAsync("queue", "保存下载队列失败");
-        LogInfo("queue", $"已为 {refreshed}/{distinctItems.Count} 个队列项刷新下载链接。");
-    }
-
     private static bool IsCloudflareSessionError(Exception ex)
     {
-        if (ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden })
+        if (ex is CloudflareChallengeException || ex is HttpRequestException { StatusCode: HttpStatusCode.Forbidden })
         {
             return true;
         }
@@ -351,7 +300,7 @@ public partial class MainWindow
                ex.Message.Contains("403 (Forbidden)", StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>判断 URL 是否属于当前站点（而非媒体 CDN 等外部域名）。</summary>
+    /// <summary>判断 URL 是否属于当前站点或当前验证会话主机（而非媒体 CDN 等外部域名）。</summary>
     private bool IsSiteHostUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
@@ -359,8 +308,16 @@ public partial class MainWindow
             return false;
         }
 
-        return string.Equals(uri.Host, _settings.SiteHost, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(uri.Host, $"www.{_settings.SiteHost}", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(uri.Host, _settings.SiteHost, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(uri.Host, $"www.{_settings.SiteHost}", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var sessionHost = _cloudflareWindow?.SessionBaseUri.Host;
+        return !string.IsNullOrWhiteSpace(sessionHost) &&
+               (string.Equals(uri.Host, sessionHost, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(uri.Host, $"www.{sessionHost}", StringComparison.OrdinalIgnoreCase));
     }
 
     private sealed class SessionVerification
@@ -437,13 +394,8 @@ public partial class MainWindow
 
             StatusText.Text = $"Cloudflare 会话已恢复，当前共 {_appState.Cookies.Count} 个 Cookie。";
             LogInfo("cloudflare", $"[{operationId}] Cloudflare 会话已恢复，Cookie 数量 {_appState.Cookies.Count}");
+            // 验证完成后只唤醒当前等待验证的业务请求（如正在开始的下载项），不再后台批量解析整条下载队列。
             verification.Completion.TrySetResult(true);
-            var recoveredClient = _apiClient;
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
-            {
-                if (!_isWindowClosing && ReferenceEquals(recoveredClient, _apiClient))
-                    _ = RefreshQueueUrlsAfterSessionRestoreAsync();
-            }));
         }
         catch (Exception) when (token.IsCancellationRequested)
         {

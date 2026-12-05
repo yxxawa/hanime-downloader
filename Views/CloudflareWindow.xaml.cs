@@ -20,7 +20,14 @@ public partial class CloudflareWindow : Window
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Hanime1Downloader.CSharp",
         "WebView2",
-        _siteHost);
+        SanitizeProfileFolderName(_siteHost));
+
+    private static string SanitizeProfileFolderName(string host)
+    {
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var cleaned = new string(host.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
+        return string.IsNullOrWhiteSpace(cleaned) || cleaned is "." or ".." ? "default" : cleaned;
+    }
 
     private static readonly TimeSpan PagePollInterval = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan SearchWatchMaxWait = TimeSpan.FromSeconds(20);
@@ -53,6 +60,8 @@ public partial class CloudflareWindow : Window
     private TaskCompletionSource<bool>? _verificationCompletionSource;
     private bool _autoCompleteWhenReady;
     private bool _initialized;
+    private bool _allowClose;
+    private bool _disposed;
 
     public string CookieHeader { get; private set; } = string.Empty;
     public string BrowserVersion { get; private set; } = string.Empty;
@@ -60,16 +69,30 @@ public partial class CloudflareWindow : Window
 
     public CloudflareWindow(string siteHost = "hanime1.me")
     {
-        _siteHost = siteHost;
-        _sessionContext = new SiteSessionContext(siteHost);
+        _siteHost = SiteSessionContext.NormalizeHost(siteHost);
+        _sessionContext = new SiteSessionContext(_siteHost);
         _cookieBridge = new CookieSessionBridge(_sessionContext);
         InitializeComponent();
-        StatusText.Text = $"请在内置浏览器中完成 {siteHost} 的 Cloudflare 验证。";
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 32, MinimizeButton, MaximizeButton, CloseButton, MaximizeGlyph);
+        StatusText.Text = $"请在内置浏览器中完成 {_siteHost} 的 Cloudflare 验证。";
         Loaded += OnLoaded;
         Closing += OnClosing;
         Closed += (_, _) =>
         {
+            _disposed = true;
             _pollTimer.Stop();
+            _pollTimer.Tick -= OnPollTimerTick;
+            _autoCompleteWhenReady = false;
+            _verificationCompletionSource?.TrySetResult(false);
+            _verificationCancellation?.Cancel();
+            foreach (var key in _scriptFetchWaiters.Keys.ToList())
+            {
+                if (_scriptFetchWaiters.TryRemove(key, out var waiter))
+                {
+                    waiter.TrySetCanceled();
+                }
+            }
+            _initializedCompletionSource.TrySetResult(true);
             try
             {
                 Browser?.Dispose();
@@ -79,17 +102,30 @@ public partial class CloudflareWindow : Window
                 AppLogger.Info("cloudflare", $"WebView2 释放失败: {ex.Message}");
             }
         };
-        _pollTimer.Tick += async (_, _) =>
+        _pollTimer.Tick += OnPollTimerTick;
+    }
+
+    private async void OnPollTimerTick(object? sender, EventArgs e)
+    {
+        try
         {
-            try
-            {
-                await CheckVerificationStateAsync();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Info("cloudflare", $"验证状态轮询异常: {ex.Message}");
-            }
-        };
+            await CheckVerificationStateAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Info("cloudflare", $"验证状态轮询异常: {ex.Message}");
+        }
+    }
+
+    /// <summary>切站或程序退出时真正关闭验证窗口并释放 WebView2，不被 OnClosing 拦截隐藏。</summary>
+    public void ForceClose()
+    {
+        _allowClose = true;
+        _pollTimer.Stop();
+        _autoCompleteWhenReady = false;
+        _verificationCompletionSource?.TrySetResult(false);
+        _verificationCancellation?.Cancel();
+        Close();
     }
 
     public async Task ImportCookiesAsync(IReadOnlyList<BrowserCookieRecord> cookies, CancellationToken cancellationToken = default)
@@ -98,32 +134,47 @@ public partial class CloudflareWindow : Window
         await EnsureInitializedAsync().WaitAsync(cancellationToken);
         var core = Browser.CoreWebView2 ?? throw new InvalidOperationException("浏览器上下文尚未初始化，请先完成验证。");
         var manager = core.CookieManager;
-        var previousCookies = await manager.GetCookiesAsync(_siteBaseUrl).WaitAsync(cancellationToken);
+        var allExistingCookies = await manager.GetCookiesAsync(string.Empty).WaitAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        // 清除和导入在同一次 UI 调度中完成，前台接管不会插进这两步之间。
-        foreach (var cookie in previousCookies) manager.DeleteCookie(cookie);
-        foreach (var record in cookies.Where(record => !string.IsNullOrWhiteSpace(record.Name) && !string.IsNullOrWhiteSpace(record.Value)))
+        // 清除和导入在同一次 UI 调度中完成，前台接管不会插进这两步之间；
+        // 按受信任站点域清理（含 .me/.com 别名），同时跳过非法/第三方 Cookie，避免单条异常清空会话。
+        foreach (var existing in allExistingCookies.Where(c => _sessionContext.IsTrustedCookieDomain(c.Domain)))
         {
-            var cookie = manager.CreateCookie(
-                record.Name,
-                record.Value,
-                string.IsNullOrWhiteSpace(record.Domain) ? $".{_siteHost}" : record.Domain,
-                string.IsNullOrWhiteSpace(record.Path) ? "/" : record.Path);
-            cookie.IsHttpOnly = record.IsHttpOnly;
-            cookie.IsSecure = record.IsSecure;
-            if (record.Expires is double expiresUnixSeconds)
+            manager.DeleteCookie(existing);
+        }
+
+        foreach (var record in cookies.Where(record =>
+                     !string.IsNullOrWhiteSpace(record.Name) &&
+                     !string.IsNullOrWhiteSpace(record.Value) &&
+                     _sessionContext.IsTrustedCookieDomain(record.Domain)))
+        {
+            try
             {
-                try
+                var cookie = manager.CreateCookie(
+                    record.Name,
+                    record.Value,
+                    string.IsNullOrWhiteSpace(record.Domain) ? $".{_siteHost}" : record.Domain,
+                    string.IsNullOrWhiteSpace(record.Path) ? "/" : record.Path);
+                cookie.IsHttpOnly = record.IsHttpOnly;
+                cookie.IsSecure = record.IsSecure;
+                if (record.Expires is double expiresUnixSeconds)
                 {
-                    cookie.Expires = DateTimeOffset.FromUnixTimeSeconds((long)expiresUnixSeconds).UtcDateTime;
+                    try
+                    {
+                        cookie.Expires = DateTimeOffset.FromUnixTimeSeconds((long)expiresUnixSeconds).UtcDateTime;
+                    }
+                    catch
+                    {
+                        // 过期时间异常时保持会话 Cookie。
+                    }
                 }
-                catch
-                {
-                    // 过期时间异常时保持会话 Cookie。
-                }
+                manager.AddOrUpdateCookie(cookie);
             }
-            manager.AddOrUpdateCookie(cookie);
+            catch (Exception ex)
+            {
+                AppLogger.Info("cloudflare", $"跳过无效导入 Cookie '{record.Name}': {ex.Message}");
+            }
         }
 
         var imported = await _cookieBridge.ExportCookiesAsync(manager).WaitAsync(cancellationToken);
@@ -132,6 +183,29 @@ public partial class CloudflareWindow : Window
         CookieHeader = _cookieBridge.BuildCookieHeader(Cookies);
         FinishButton.IsEnabled = CookieHeader.Contains("cf_clearance=", StringComparison.OrdinalIgnoreCase);
         StatusText.Text = FinishButton.IsEnabled ? "已导入 Cookie，请刷新或直接继续使用。" : "已导入 Cookie，但未检测到 cf_clearance。";
+    }
+
+    public async Task ClearAuthCookiesKeepClearanceAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureInitializedAsync().WaitAsync(cancellationToken);
+        if (Browser.CoreWebView2 is not { } core)
+        {
+            return;
+        }
+
+        var existing = await core.CookieManager.GetCookiesAsync(string.Empty).WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        foreach (var cookie in existing)
+        {
+            if (_sessionContext.IsTrustedCookieDomain(cookie.Domain) &&
+                !cookie.Name.Equals("cf_clearance", StringComparison.OrdinalIgnoreCase))
+            {
+                core.CookieManager.DeleteCookie(cookie);
+            }
+        }
+
+        Cookies = await _cookieBridge.ExportCookiesAsync(core.CookieManager).WaitAsync(cancellationToken);
+        CookieHeader = _cookieBridge.BuildCookieHeader(Cookies);
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -205,7 +279,9 @@ public partial class CloudflareWindow : Window
         var environment = await CoreWebView2Environment.CreateAsync(
             userDataFolder: WebViewUserDataFolder,
             options: environmentOptions);
+        if (_disposed) return;
         await Browser.EnsureCoreWebView2Async(environment);
+        if (_disposed || Browser.CoreWebView2 is null) return;
         Browser.CoreWebView2.Settings.AreDevToolsEnabled = false;
         Browser.CoreWebView2.Settings.IsStatusBarEnabled = false;
         Browser.CoreWebView2.Settings.IsZoomControlEnabled = false;
@@ -229,7 +305,7 @@ public partial class CloudflareWindow : Window
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (_verificationCompletionSource is not null && !_verificationCompletionSource.Task.IsCompleted)
+        if (!_allowClose && _verificationCompletionSource is not null && !_verificationCompletionSource.Task.IsCompleted)
         {
             e.Cancel = true;
             _pollTimer.Stop();
@@ -239,15 +315,22 @@ public partial class CloudflareWindow : Window
             Hide();
             return;
         }
+        _pollTimer.Stop();
+        _autoCompleteWhenReady = false;
+        _verificationCompletionSource?.TrySetResult(false);
+        _verificationCancellation?.Cancel();
         _initialized = false;
     }
 
     private async Task ClearHanimeCookiesAsync(CancellationToken cancellationToken)
     {
         if (Browser.CoreWebView2 is not { } core) return;
-        var cookies = await core.CookieManager.GetCookiesAsync(_siteBaseUrl).WaitAsync(cancellationToken);
+        var cookies = await core.CookieManager.GetCookiesAsync(string.Empty).WaitAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        foreach (var cookie in cookies) core.CookieManager.DeleteCookie(cookie);
+        foreach (var cookie in cookies.Where(c => _sessionContext.IsTrustedCookieDomain(c.Domain)))
+        {
+            core.CookieManager.DeleteCookie(cookie);
+        }
 
         Cookies = [];
         CookieHeader = string.Empty;

@@ -1,4 +1,5 @@
 using Hanime1Downloader.CSharp.Models;
+using Hanime1Downloader.CSharp.Services;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
@@ -21,6 +22,7 @@ public partial class FilterDialog : Window
     {
         _isInitializing = true;
         InitializeComponent();
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 32, closeButton: CloseButton);
         FilterOptions = new SearchFilterOptions
         {
             Genre = currentOptions.Genre,

@@ -1,66 +1,133 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- System color overrides -->
     <SolidColorBrush x:Key="{x:Static SystemColors.WindowBrushKey}" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.WindowTextBrushKey}" Color="#111827"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.WindowTextBrushKey}" Color="#1D1D1F"/>
     <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.ControlTextBrushKey}" Color="#111827"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.ControlTextBrushKey}" Color="#1D1D1F"/>
     <SolidColorBrush x:Key="{x:Static SystemColors.MenuBrushKey}" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.MenuTextBrushKey}" Color="#111827"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#E8F3FF"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}" Color="#111827"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.GrayTextBrushKey}" Color="#6B7280"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#EDF5FB"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}" Color="#111827"/>
-    <SolidColorBrush x:Key="ThemeWindowBackgroundBrush" Color="#F4F6F8"/>
-    <SolidColorBrush x:Key="ThemeDialogBackgroundBrush" Color="#F7F8FA"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.MenuTextBrushKey}" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}" Color="#E6F2FF"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.GrayTextBrushKey}" Color="#86868B"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#F0F2F5"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}" Color="#1D1D1F"/>
+
+    <!-- macOS Sequoia Light Surfaces -->
+    <SolidColorBrush x:Key="ThemeWindowBackgroundBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="ThemeDialogBackgroundBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="ThemeToolbarBackgroundBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="ThemeSidebarBackgroundBrush" Color="#F0F0F3"/>
+    <SolidColorBrush x:Key="ThemeInspectorBackgroundBrush" Color="#F6F6F8"/>
     <SolidColorBrush x:Key="ThemeSurfaceBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="ThemeSurfaceAltBrush" Color="#FAFBFD"/>
-    <SolidColorBrush x:Key="ThemeSurfaceSubtleBrush" Color="#F5F7FA"/>
-    <SolidColorBrush x:Key="ThemeSurfaceFooterBrush" Color="#F0F3F6"/>
-    <SolidColorBrush x:Key="ThemeSurfaceHoverBrush" Color="#F0F5FC"/>
-    <SolidColorBrush x:Key="ThemeSummaryPanelBrush" Color="#F5F8FD"/>
-    <SolidColorBrush x:Key="ThemeSummaryPanelBorderBrush" Color="#D9E4F1"/>
-    <SolidColorBrush x:Key="ThemeBorderBrush" Color="#D9E1EB"/>
-    <SolidColorBrush x:Key="ThemeBorderStrongBrush" Color="#BCC9DA"/>
-    <SolidColorBrush x:Key="ThemeBorderChromeBrush" Color="#CBD5E3"/>
-    <SolidColorBrush x:Key="ThemeBorderSubtleBrush" Color="#E8EDF4"/>
-    <SolidColorBrush x:Key="ThemeBorderAltBrush" Color="#DFE6EF"/>
-    <SolidColorBrush x:Key="ThemeTextPrimaryBrush" Color="#101828"/>
-    <SolidColorBrush x:Key="ThemeTextBrush" Color="#111827"/>
-    <SolidColorBrush x:Key="ThemeTextSecondaryBrush" Color="#475467"/>
-    <SolidColorBrush x:Key="ThemeTextMutedBrush" Color="#667085"/>
-    <SolidColorBrush x:Key="ThemeTextSubtleBrush" Color="#6B7280"/>
-    <SolidColorBrush x:Key="ThemeTextTertiaryBrush" Color="#98A2B3"/>
-    <SolidColorBrush x:Key="ThemeTextNeutralBrush" Color="#4B5563"/>
-    <SolidColorBrush x:Key="ThemeAccentBrush" Color="#1677FF"/>
-    <SolidColorBrush x:Key="ThemeAccentHoverBrush" Color="#0F67DB"/>
-    <SolidColorBrush x:Key="ThemeAccentPressedBrush" Color="#0958D9"/>
+    <SolidColorBrush x:Key="ThemeSurfaceAltBrush" Color="#F7F7F9"/>
+    <SolidColorBrush x:Key="ThemeSurfaceSubtleBrush" Color="#EFEFF2"/>
+    <SolidColorBrush x:Key="ThemeSurfaceFooterBrush" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="ThemeSurfaceHoverBrush" Color="#0C000000"/>
+    <SolidColorBrush x:Key="ThemeSummaryPanelBrush" Color="#EEF6FF"/>
+    <SolidColorBrush x:Key="ThemeSummaryPanelBorderBrush" Color="#CBE2FF"/>
+
+    <!-- macOS Segmented Control -->
+    <SolidColorBrush x:Key="ThemeTabTrackBrush" Color="#11000000"/>
+    <SolidColorBrush x:Key="ThemeTabActiveBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="ThemeTabActiveBorderBrush" Color="#16000000"/>
+
+    <!-- Translucent Hairline Borders (razor-crisp at high DPI) -->
+    <SolidColorBrush x:Key="ThemeBorderBrush" Color="#16000000"/>
+    <SolidColorBrush x:Key="ThemeBorderStrongBrush" Color="#28000000"/>
+    <SolidColorBrush x:Key="ThemeBorderChromeBrush" Color="#1A000000"/>
+    <SolidColorBrush x:Key="ThemeBorderSubtleBrush" Color="#0E000000"/>
+    <SolidColorBrush x:Key="ThemeBorderAltBrush" Color="#12000000"/>
+
+    <!-- Apple HIG Typography Hierarchy -->
+    <SolidColorBrush x:Key="ThemeTextPrimaryBrush" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="ThemeTextBrush" Color="#2C2C2E"/>
+    <SolidColorBrush x:Key="ThemeTextSecondaryBrush" Color="#5C5C60"/>
+    <SolidColorBrush x:Key="ThemeTextMutedBrush" Color="#86868B"/>
+    <SolidColorBrush x:Key="ThemeTextSubtleBrush" Color="#8E8E93"/>
+    <SolidColorBrush x:Key="ThemeTextTertiaryBrush" Color="#AEAEB2"/>
+    <SolidColorBrush x:Key="ThemeTextNeutralBrush" Color="#525257"/>
+
+    <!-- Apple System Blue Accent -->
+    <SolidColorBrush x:Key="ThemeAccentBrush" Color="#007AFF"/>
+    <SolidColorBrush x:Key="ThemeAccentHoverBrush" Color="#006BE0"/>
+    <SolidColorBrush x:Key="ThemeAccentPressedBrush" Color="#005AC2"/>
     <SolidColorBrush x:Key="ThemeAccentForegroundBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="ThemeSettingsPrimaryBrush" Color="#175BBB"/>
+    <SolidColorBrush x:Key="ThemeAccentSoftBrush" Color="#16007AFF"/>
+    <SolidColorBrush x:Key="ThemeAccentSoftBorderBrush" Color="#32007AFF"/>
+    <SolidColorBrush x:Key="ThemeAccentTextBrush" Color="#0066D6"/>
+    <SolidColorBrush x:Key="ThemeFocusRingBrush" Color="#3C007AFF"/>
+    <SolidColorBrush x:Key="ThemeSettingsPrimaryBrush" Color="#007AFF"/>
+
+    <!-- Subtle macOS Tactile Primary Gradient -->
+    <LinearGradientBrush x:Key="ThemeAccentGradientBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#1A88FF" Offset="0"/>
+        <GradientStop Color="#007AFF" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- Tactile Controls -->
     <SolidColorBrush x:Key="ThemeButtonBackgroundBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="ThemeButtonBorderBrush" Color="#C7D2E1"/>
-    <SolidColorBrush x:Key="ThemeButtonForegroundBrush" Color="#344054"/>
-    <SolidColorBrush x:Key="ThemeButtonHoverBrush" Color="#EFF4FB"/>
-    <SolidColorBrush x:Key="ThemeButtonPressedBrush" Color="#E3ECF9"/>
+    <LinearGradientBrush x:Key="ThemeButtonBorderBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#18000000" Offset="0"/>
+        <GradientStop Color="#2B000000" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="ThemeButtonForegroundBrush" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="ThemeButtonHoverBrush" Color="#F7F7F9"/>
+    <SolidColorBrush x:Key="ThemeButtonPressedBrush" Color="#EBEBF0"/>
+
+    <!-- Inset Search & Text Fields -->
     <SolidColorBrush x:Key="ThemeInputBackgroundBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="ThemeInputBorderBrush" Color="#C7D2E1"/>
-    <SolidColorBrush x:Key="ThemeInputForegroundBrush" Color="#111827"/>
-    <SolidColorBrush x:Key="ThemeSelectionBrush" Color="#E8F3FF"/>
-    <SolidColorBrush x:Key="ThemeSelectionBorderBrush" Color="#1677FF"/>
-    <SolidColorBrush x:Key="ThemeSelectionInactiveBrush" Color="#EDF5FB"/>
-    <SolidColorBrush x:Key="ThemeSelectionInactiveBorderBrush" Color="#93C5FD"/>
-    <SolidColorBrush x:Key="ThemeBadgeNeutralBorderBrush" Color="#D5DCE5"/>
-    <SolidColorBrush x:Key="ThemeBadgeInfoBrush" Color="#EFF6FF"/>
-    <SolidColorBrush x:Key="ThemeBadgeInfoBorderBrush" Color="#BFDBFE"/>
-    <SolidColorBrush x:Key="ThemeBadgeInfoTextBrush" Color="#1D4ED8"/>
-    <SolidColorBrush x:Key="ThemeSuccessBrush" Color="#E6F7EE"/>
-    <SolidColorBrush x:Key="ThemeSuccessSoftBrush" Color="#ECFDF3"/>
-    <SolidColorBrush x:Key="ThemeSuccessBorderBrush" Color="#ABEFC6"/>
-    <SolidColorBrush x:Key="ThemeSuccessTextBrush" Color="#067647"/>
-    <SolidColorBrush x:Key="ThemeErrorBrush" Color="#FFF1F0"/>
-    <SolidColorBrush x:Key="ThemeErrorSoftBrush" Color="#FEF3F2"/>
-    <SolidColorBrush x:Key="ThemeErrorBorderBrush" Color="#FECACA"/>
-    <SolidColorBrush x:Key="ThemeErrorTextBrush" Color="#B42318"/>
-    <SolidColorBrush x:Key="ThemeCoverPlaceholderBrush" Color="#DCE6F2"/>
-    <SolidColorBrush x:Key="ThemeCoverPlaceholderBorderBrush" Color="#D5DFEA"/>
+    <SolidColorBrush x:Key="ThemeSearchWellBackgroundBrush" Color="#0B000000"/>
+    <SolidColorBrush x:Key="ThemeInputBorderBrush" Color="#1E000000"/>
+    <SolidColorBrush x:Key="ThemeInputHoverBorderBrush" Color="#32000000"/>
+    <SolidColorBrush x:Key="ThemeInputForegroundBrush" Color="#1D1D1F"/>
+
+    <!-- Switch Track -->
+    <SolidColorBrush x:Key="ThemeSwitchTrackOffBrush" Color="#24000000"/>
+    <SolidColorBrush x:Key="ThemeSwitchTrackHoverBrush" Color="#32000000"/>
+    <SolidColorBrush x:Key="ThemeSwitchThumbBrush" Color="#FFFFFF"/>
+
+    <!-- Selection -->
+    <SolidColorBrush x:Key="ThemeSelectionBrush" Color="#18007AFF"/>
+    <SolidColorBrush x:Key="ThemeSelectionBorderBrush" Color="#007AFF"/>
+    <SolidColorBrush x:Key="ThemeSelectionInactiveBrush" Color="#0E000000"/>
+    <SolidColorBrush x:Key="ThemeSelectionInactiveBorderBrush" Color="#40007AFF"/>
+
+    <!-- Chips & Semantic Badges -->
+    <SolidColorBrush x:Key="ThemeChipBackgroundBrush" Color="#0A000000"/>
+    <SolidColorBrush x:Key="ThemeChipBorderBrush" Color="#12000000"/>
+    <SolidColorBrush x:Key="ThemeChipForegroundBrush" Color="#525257"/>
+    <SolidColorBrush x:Key="ThemeBadgeNeutralBorderBrush" Color="#16000000"/>
+    <SolidColorBrush x:Key="ThemeBadgeInfoBrush" Color="#16007AFF"/>
+    <SolidColorBrush x:Key="ThemeBadgeInfoBorderBrush" Color="#2E007AFF"/>
+    <SolidColorBrush x:Key="ThemeBadgeInfoTextBrush" Color="#0066D6"/>
+    <SolidColorBrush x:Key="ThemeSuccessBrush" Color="#F2FBF5"/>
+    <SolidColorBrush x:Key="ThemeSuccessSoftBrush" Color="#1828CD41"/>
+    <SolidColorBrush x:Key="ThemeSuccessBorderBrush" Color="#3C28CD41"/>
+    <SolidColorBrush x:Key="ThemeSuccessTextBrush" Color="#187E34"/>
+    <SolidColorBrush x:Key="ThemeWarningSoftBrush" Color="#1AFF9500"/>
+    <SolidColorBrush x:Key="ThemeWarningBorderBrush" Color="#42FF9500"/>
+    <SolidColorBrush x:Key="ThemeWarningTextBrush" Color="#B25E00"/>
+    <SolidColorBrush x:Key="ThemeErrorBrush" Color="#FFF5F4"/>
+    <SolidColorBrush x:Key="ThemeErrorSoftBrush" Color="#18FF3B30"/>
+    <SolidColorBrush x:Key="ThemeErrorBorderBrush" Color="#3EFF3B30"/>
+    <SolidColorBrush x:Key="ThemeErrorTextBrush" Color="#C92A22"/>
+    <SolidColorBrush x:Key="ThemeDangerHoverBrush" Color="#18FF3B30"/>
+    <SolidColorBrush x:Key="ThemeDangerBorderBrush" Color="#45FF3B30"/>
+    <SolidColorBrush x:Key="ThemeDangerTextBrush" Color="#D72A20"/>
+
+    <!-- Settings Sidebar Category Icon Tints (macOS Squircle Badges) -->
+    <SolidColorBrush x:Key="ThemeNavBlueBrush" Color="#007AFF"/>
+    <SolidColorBrush x:Key="ThemeNavIndigoBrush" Color="#5856D6"/>
+    <SolidColorBrush x:Key="ThemeNavOrangeBrush" Color="#FF9500"/>
+    <SolidColorBrush x:Key="ThemeNavPinkBrush" Color="#AF52DE"/>
+    <SolidColorBrush x:Key="ThemeNavGrayBrush" Color="#636366"/>
+
+    <!-- Media & Overlay Scrollbars -->
+    <SolidColorBrush x:Key="ThemeCoverPlaceholderBrush" Color="#0C000000"/>
+    <SolidColorBrush x:Key="ThemeCoverPlaceholderBorderBrush" Color="#12000000"/>
+    <SolidColorBrush x:Key="ThemeScrollThumbBrush" Color="#28000000"/>
+    <SolidColorBrush x:Key="ThemeScrollThumbHoverBrush" Color="#46000000"/>
+    <SolidColorBrush x:Key="ThemeScrollThumbPressedBrush" Color="#64000000"/>
+    <Color x:Key="ThemeShadowColor">#18000000</Color>
 </ResourceDictionary>

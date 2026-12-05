@@ -156,6 +156,7 @@ internal static partial class Program
         var savedSettings = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(dialog.Settings))!;
         Check(savedSettings.FileNamingRule == savedRule, "custom default rule survives settings JSON persistence");
         dialog.Close(); queueDialog.Close(); batch.Close();
+        CheckMultiSelectAuditFixes();
         CheckSettingsWorkflow(app);
         app.Shutdown();
     }

@@ -86,8 +86,15 @@ public partial class CloudflareWindow
         private void StopNavigationTracking()
         {
             if (_core is null) return;
-            _core.NavigationStarting -= OnNavigationStarting;
-            _core.DOMContentLoaded -= OnDomReady;
+            try
+            {
+                _core.NavigationStarting -= OnNavigationStarting;
+                _core.DOMContentLoaded -= OnDomReady;
+            }
+            catch
+            {
+                // WebView2 已释放时忽略 COM 退订异常。
+            }
             _core = null;
         }
 

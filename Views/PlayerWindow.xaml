@@ -3,38 +3,259 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="播放"
-        Width="920"
-        Height="620"
+        Width="980"
+        Height="640"
         MinWidth="720"
         MinHeight="420"
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         ResizeMode="CanResize"
-        Background="#111111">
-    <Grid>
+        Background="#0B0B0D">
+    <Window.Resources>
+        <Style x:Key="PlayerGhostButtonStyle" TargetType="Button">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="#AEAEB2"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <ContentPresenter.Resources>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                                    </Style>
+                                </ContentPresenter.Resources>
+                            </ContentPresenter>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#18FFFFFF"/>
+                                <Setter Property="Foreground" Value="#F5F5F7"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#26FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PlayerGhostToggleStyle" TargetType="ToggleButton">
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Padding" Value="9,0"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="#AEAEB2"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Surface"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <ContentPresenter.Resources>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"/>
+                                    </Style>
+                                </ContentPresenter.Resources>
+                            </ContentPresenter>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#18FFFFFF"/>
+                                <Setter Property="Foreground" Value="#F5F5F7"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#280A84FF"/>
+                                <Setter Property="Foreground" Value="#64B2FF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PlayerCaptionButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="32"/>
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Foreground" Value="#AEAEB2"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#18FFFFFF"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#28FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PlayerCaptionCloseButtonStyle" TargetType="Button" BasedOn="{StaticResource PlayerCaptionButtonStyle}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="6"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#E81123"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#C50F1F"/>
+                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid x:Name="RootLayout" Background="#000000">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <DockPanel Margin="10,10,10,8"
-                   LastChildFill="False">
-            <Button DockPanel.Dock="Right"
-                    Width="88"
-                    Height="26"
-                    Margin="10,0,0,0"
-                    Content="复制链接"
-                    Click="CopyLinkButton_OnClick"/>
-            <Border Padding="0,0,0,2"
-                    BorderBrush="#2A2A2A"
-                    BorderThickness="0,0,0,1">
-                <TextBlock x:Name="TitleText"
-                           VerticalAlignment="Center"
-                           Foreground="White"
-                           FontSize="14"
-                           FontWeight="SemiBold"
-                           TextTrimming="CharacterEllipsis"/>
-            </Border>
-        </DockPanel>
-        <wv2:WebView2 x:Name="Browser" Grid.Row="1" Margin="10,0,10,10"/>
+
+        <!-- Dedicated Slim 34px Cinema Title Bar -->
+        <Border x:Name="HeaderBar"
+                Grid.Row="0"
+                Height="34"
+                Background="#141416"
+                BorderBrush="#16FFFFFF"
+                BorderThickness="0,0,0,1"
+                Padding="12,0,6,0">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="12,0,0,0">
+                    <ToggleButton x:Name="PinButton"
+                                  Height="24"
+                                  Style="{StaticResource PlayerGhostToggleStyle}"
+                                  ToolTip="窗口置顶"
+                                  Checked="PinButton_OnChanged"
+                                  Unchecked="PinButton_OnChanged">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="M 4.5 2 L 9.5 2 L 8.7 6.2 L 10.6 7.8 L 3.4 7.8 L 5.3 6.2 Z M 7 7.8 L 7 12.2"
+                                  Width="12.5" Height="12.5" Margin="0,0,4.5,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
+                                  StrokeThickness="1.25" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                            <TextBlock x:Name="PinButtonLabel" Text="置顶"/>
+                        </StackPanel>
+                    </ToggleButton>
+
+                    <Button x:Name="CopyLinkButton"
+                            Height="24"
+                            Margin="2,0,0,0"
+                            Style="{StaticResource PlayerGhostButtonStyle}"
+                            ToolTip="复制当前视频流直链"
+                            Click="CopyLinkButton_OnClick">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="M 5.6 8.4 L 8.4 5.6 M 4.4 6.4 L 3.1 7.7 A 2.1 2.1 0 0 0 6.1 10.7 L 7.4 9.4 M 9.6 7.6 L 10.9 6.3 A 2.1 2.1 0 0 0 7.9 3.3 L 6.6 4.6"
+                                  Width="12.5" Height="12.5" Margin="0,0,4.5,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                            <TextBlock x:Name="CopyLinkLabel" Text="复制链接"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Border Width="1" Height="13" Margin="8,0,6,0" VerticalAlignment="Center" Background="#1EFFFFFF"/>
+
+                    <Button x:Name="MinimizeButton" Style="{StaticResource PlayerCaptionButtonStyle}" ToolTip="最小化">
+                        <Path Data="M 0 5 L 9.5 5" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    </Button>
+                    <Button x:Name="MaximizeButton" Margin="2,0,0,0" Style="{StaticResource PlayerCaptionButtonStyle}" ToolTip="最大化">
+                        <Path x:Name="MaximizeGlyph" Data="M 1 1 L 8.5 1 L 8.5 8.5 L 1 8.5 Z" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.15" StrokeLineJoin="Round"/>
+                    </Button>
+                    <Button x:Name="CloseButton" Margin="2,0,0,0" Style="{StaticResource PlayerCaptionCloseButtonStyle}" ToolTip="关闭">
+                        <Path Data="M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.25" StrokeStartLineCap="Round"/>
+                    </Button>
+                </StackPanel>
+
+                <DockPanel VerticalAlignment="Center" LastChildFill="True">
+                    <Image DockPanel.Dock="Left"
+                           Source="{StaticResource AppIconImage}"
+                           Width="14" Height="14"
+                           Margin="0,0,8,0"
+                           VerticalAlignment="Center"/>
+                    <Border x:Name="FormatBadge"
+                            DockPanel.Dock="Left"
+                            Margin="0,0,8,0"
+                            Padding="5.5,1"
+                            VerticalAlignment="Center"
+                            Background="#240A84FF"
+                            BorderBrush="#400A84FF"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Visibility="Collapsed">
+                        <TextBlock x:Name="FormatBadgeText"
+                                   Text="MP4"
+                                   FontSize="10"
+                                   FontWeight="SemiBold"
+                                   Foreground="#64B2FF"/>
+                    </Border>
+                    <TextBlock x:Name="TitleText"
+                               VerticalAlignment="Center"
+                               Foreground="#E5E5EA"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </DockPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Pure Cinema Video Stage -->
+        <wv2:WebView2 x:Name="Browser" Grid.Row="1" Margin="0"/>
     </Grid>
 </Window>

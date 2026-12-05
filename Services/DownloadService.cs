@@ -79,10 +79,12 @@ public sealed partial class DownloadService
 
         response.EnsureSuccessStatusCode();
         EnsureMediaResponse(response);
+        var contentLength = response.Content.Headers.ContentRange?.Length
+            ?? (response.StatusCode == HttpStatusCode.OK ? response.Content.Headers.ContentLength : null);
         return new DownloadProbeResult
         {
             ContentType = response.Content.Headers.ContentType?.MediaType ?? string.Empty,
-            ContentLength = response.Content.Headers.ContentRange?.Length ?? response.Content.Headers.ContentLength,
+            ContentLength = contentLength,
             IsPartial = response.StatusCode == HttpStatusCode.PartialContent
         };
     }
@@ -123,10 +125,16 @@ public sealed partial class DownloadService
                 {
                     progressMonitor.ReportRetry(attempt, _retryPolicy.MaxAttempts);
                 }
-                await DownloadSingleAttemptAsync(uri, finalPath, tmpPath, progress, attempt, token);
+                await DownloadSingleAttemptAsync(uri, tmpPath, progress, attempt, token);
                 return true;
             },
             cancellationToken);
+
+        // 本地重命名放在网络重试之外，避免目标文件冲突等确定性 IO 错误触发整片重下。
+        cancellationToken.ThrowIfCancellationRequested();
+        RejectReparsePoint(finalPath);
+        File.Move(tmpPath, finalPath, overwrite: false);
+        TryDelete(GetResumeMetadataPath(tmpPath));
         return finalPath;
     }
 

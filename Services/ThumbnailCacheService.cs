@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -10,14 +9,14 @@ namespace Hanime1Downloader.CSharp.Services;
 
 /// <summary>
 /// 封面缓存：内存 LRU + 磁盘缓存。
-/// 1. 命中时只更新 LRU 顺序，不再「命中即入队」，避免热点封面被误驱逐后反复下载；
-/// 2. 磁盘缓存按 URL 的 SHA-256 命名，重启/重新搜索后无需重复下载；
-/// 3. 磁盘缓存总大小超上限时按最后访问时间清理。
+/// 1. 内存表与 LRU 链表在同一把锁内原子同步，失败条目不泄漏容量也不误删后续重试；
+/// 2. 所有 IO/解码均脱离 UI 线程执行（ConfigureAwait(false)），不卡顿 WPF 界面；
+/// 3. 磁盘缓存使用唯一临时文件写入并串行维护字节统计，确保 200MB 上限跨重启严格生效。
 /// </summary>
 public static class ThumbnailCacheService
 {
     private static readonly HttpClient HttpClient = CreateHttpClient();
-    private static readonly ConcurrentDictionary<string, Lazy<Task<BitmapSource?>>> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, Lazy<Task<BitmapSource?>>> Cache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<string> LruOrder = new();
     private static readonly Dictionary<string, LinkedListNode<string>> LruNodes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object LruSync = new();
@@ -25,6 +24,7 @@ public static class ThumbnailCacheService
     private static readonly SemaphoreSlim DownloadGate = new(8, 8);
 
     private static readonly string DiskCacheDirectory = Path.Combine(AppPaths.DataDirectory, "thumbcache");
+    private static readonly object DiskCacheSync = new();
     private const long DiskCacheMaxBytes = 200L * 1024 * 1024;
     private static long _diskCacheBytes = -1;
 
@@ -48,87 +48,99 @@ public static class ThumbnailCacheService
 
     public static Task<BitmapSource?> GetAsync(string url, int decodePixelWidth)
     {
-        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out _))
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
             return Task.FromResult<BitmapSource?>(null);
         }
 
         var key = $"{decodePixelWidth}|{url}";
-        if (Cache.TryGetValue(key, out var cached))
-        {
-            Touch(key);
-            return cached.Value;
-        }
-
-        var lazy = new Lazy<Task<BitmapSource?>>(
-            () => LoadAsync(url, decodePixelWidth),
-            LazyThreadSafetyMode.ExecutionAndPublication);
-        var actual = Cache.GetOrAdd(key, lazy);
-        Touch(key);
-        if (ReferenceEquals(actual, lazy))
-        {
-            TrimMemoryCache();
-        }
-
-        return actual.Value;
-    }
-
-    private static void Touch(string key)
-    {
+        Lazy<Task<BitmapSource?>> entry;
         lock (LruSync)
         {
-            if (LruNodes.TryGetValue(key, out var node))
+            if (Cache.TryGetValue(key, out var existing))
             {
-                if (!ReferenceEquals(LruOrder.Last, node))
-                {
-                    LruOrder.Remove(node);
-                    LruOrder.AddLast(node);
-                }
+                TouchLocked(key);
+                entry = existing;
+            }
+            else
+            {
+                Lazy<Task<BitmapSource?>>? created = null;
+                created = new Lazy<Task<BitmapSource?>>(
+                    () => LoadAsync(key, url, decodePixelWidth, created!),
+                    LazyThreadSafetyMode.ExecutionAndPublication);
+                Cache[key] = created;
+                TouchLocked(key);
+                TrimMemoryCacheLocked();
+                entry = created;
+            }
+        }
 
+        return entry.Value;
+    }
+
+    private static void TouchLocked(string key)
+    {
+        if (LruNodes.TryGetValue(key, out var node))
+        {
+            if (!ReferenceEquals(LruOrder.Last, node))
+            {
+                LruOrder.Remove(node);
+                LruOrder.AddLast(node);
+            }
+
+            return;
+        }
+
+        LruNodes[key] = LruOrder.AddLast(key);
+    }
+
+    private static void TrimMemoryCacheLocked()
+    {
+        while (LruOrder.Count > MaxCacheSize)
+        {
+            var first = LruOrder.First;
+            if (first is null)
+            {
                 return;
             }
 
-            LruNodes[key] = LruOrder.AddLast(key);
+            var evictKey = first.Value;
+            LruOrder.RemoveFirst();
+            LruNodes.Remove(evictKey);
+            Cache.Remove(evictKey);
         }
     }
 
-    private static void TrimMemoryCache()
+    private static void RemoveFailedEntry(string key, Lazy<Task<BitmapSource?>> failedEntry)
     {
-        while (true)
+        lock (LruSync)
         {
-            string? evictKey = null;
-            lock (LruSync)
+            if (Cache.TryGetValue(key, out var current) && ReferenceEquals(current, failedEntry))
             {
-                if (LruOrder.Count <= MaxCacheSize)
+                Cache.Remove(key);
+                if (LruNodes.Remove(key, out var node))
                 {
-                    return;
+                    LruOrder.Remove(node);
                 }
-
-                var first = LruOrder.First;
-                if (first is null)
-                {
-                    return;
-                }
-
-                evictKey = first.Value;
-                LruOrder.RemoveFirst();
-                LruNodes.Remove(evictKey);
             }
-
-            Cache.TryRemove(evictKey, out _);
         }
     }
 
-    private static async Task<BitmapSource?> LoadAsync(string url, int decodePixelWidth)
+    private static async Task<BitmapSource?> LoadAsync(
+        string key,
+        string url,
+        int decodePixelWidth,
+        Lazy<Task<BitmapSource?>> selfEntry)
     {
-        await DownloadGate.WaitAsync();
+        await DownloadGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var bytes = await TryReadDiskCacheAsync(url);
+            var bytes = await TryReadDiskCacheAsync(url).ConfigureAwait(false);
             if (bytes is null)
             {
-                bytes = await HttpClient.GetByteArrayAsync(url);
-                await WriteDiskCacheAsync(url, bytes);
+                bytes = await HttpClient.GetByteArrayAsync(url).ConfigureAwait(false);
+                await WriteDiskCacheAsync(url, bytes).ConfigureAwait(false);
             }
 
             using var stream = new MemoryStream(bytes);
@@ -144,8 +156,8 @@ public static class ThumbnailCacheService
         }
         catch
         {
-            // 失败不中毒缓存：移除条目，下次请求会重试而不是永远拿到 null。
-            Cache.TryRemove($"{decodePixelWidth}|{url}", out _);
+            // 失败不中毒缓存且同步清理 LRU，避免泄漏容量或误删后续重试项。
+            RemoveFailedEntry(key, selfEntry);
             return null;
         }
         finally
@@ -170,7 +182,7 @@ public static class ThumbnailCacheService
                 return null;
             }
 
-            var bytes = await File.ReadAllBytesAsync(path);
+            var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
             if (bytes.Length == 0)
             {
                 return null;
@@ -196,61 +208,106 @@ public static class ThumbnailCacheService
 
     private static async Task WriteDiskCacheAsync(string url, byte[] bytes)
     {
+        string? tmp = null;
         try
         {
             Directory.CreateDirectory(DiskCacheDirectory);
             var path = GetDiskCachePath(url);
-            var tmp = path + ".tmp";
-            await File.WriteAllBytesAsync(tmp, bytes);
+            tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            await File.WriteAllBytesAsync(tmp, bytes).ConfigureAwait(false);
+
+            long previousLength = 0;
+            try
+            {
+                if (File.Exists(path))
+                {
+                    previousLength = new FileInfo(path).Length;
+                }
+            }
+            catch
+            {
+                // 忽略旧文件长度读取失败。
+            }
+
             File.Move(tmp, path, overwrite: true);
-            Interlocked.Add(ref _diskCacheBytes, bytes.LongLength);
-            TrimDiskCache();
+            tmp = null;
+            RecordDiskWriteAndTrim(bytes.LongLength - previousLength);
         }
         catch
         {
             // 磁盘缓存失败不影响本次显示。
         }
-    }
-
-    private static void TrimDiskCache()
-    {
-        try
+        finally
         {
-            if (_diskCacheBytes < 0)
+            if (tmp is not null)
             {
-                _diskCacheBytes = Directory.EnumerateFiles(DiskCacheDirectory).Sum(file => new FileInfo(file).Length);
-            }
-
-            if (_diskCacheBytes <= DiskCacheMaxBytes)
-            {
-                return;
-            }
-
-            foreach (var file in new DirectoryInfo(DiskCacheDirectory)
-                         .EnumerateFiles("*.img")
-                         .OrderBy(file => file.LastWriteTimeUtc)
-                         .ToList())
-            {
-                if (_diskCacheBytes <= DiskCacheMaxBytes * 8 / 10)
-                {
-                    break;
-                }
-
                 try
                 {
-                    var length = file.Length;
-                    file.Delete();
-                    _diskCacheBytes -= length;
+                    if (File.Exists(tmp))
+                    {
+                        File.Delete(tmp);
+                    }
                 }
                 catch
                 {
-                    // 单个文件删除失败继续处理下一个。
+                    // 清理临时文件失败忽略。
                 }
             }
         }
-        catch
+    }
+
+    private static void RecordDiskWriteAndTrim(long byteDelta)
+    {
+        lock (DiskCacheSync)
         {
-            // 目录不可用时不清理。
+            try
+            {
+                if (_diskCacheBytes < 0)
+                {
+                    // 先扫描目录真实大小（已包含刚写入的新文件），再判断是否超限。
+                    _diskCacheBytes = Directory.EnumerateFiles(DiskCacheDirectory, "*.img")
+                        .Sum(file =>
+                        {
+                            try { return new FileInfo(file).Length; }
+                            catch { return 0L; }
+                        });
+                }
+                else
+                {
+                    _diskCacheBytes = Math.Max(0, _diskCacheBytes + byteDelta);
+                }
+
+                if (_diskCacheBytes <= DiskCacheMaxBytes)
+                {
+                    return;
+                }
+
+                foreach (var file in new DirectoryInfo(DiskCacheDirectory)
+                             .EnumerateFiles("*.img")
+                             .OrderBy(file => file.LastWriteTimeUtc)
+                             .ToList())
+                {
+                    if (_diskCacheBytes <= DiskCacheMaxBytes * 8 / 10)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        var length = file.Length;
+                        file.Delete();
+                        _diskCacheBytes = Math.Max(0, _diskCacheBytes - length);
+                    }
+                    catch
+                    {
+                        // 单个文件删除失败继续处理下一个。
+                    }
+                }
+            }
+            catch
+            {
+                // 目录不可用时不清理。
+            }
         }
     }
 }

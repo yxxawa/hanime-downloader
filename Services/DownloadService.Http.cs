@@ -22,6 +22,7 @@ public sealed partial class DownloadService
         {
             using var request = requestFactory();
             var response = await _httpClient.SendAsync(request, completionOption, token);
+            ValidateHttpUrl(GetEffectiveRequestUri(response, request.RequestUri!).AbsoluteUri);
             if (DownloadRetryPolicy.IsTransientStatus(response.StatusCode))
             {
                 var statusCode = response.StatusCode;
@@ -137,7 +138,10 @@ public sealed partial class DownloadService
     private static void EnsureMediaResponse(HttpResponseMessage response)
     {
         var mediaType = response.Content.Headers.ContentType?.MediaType;
-        if (mediaType is "text/html" or "application/xhtml+xml" or "text/plain")
+        if (mediaType is not null &&
+            (mediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Equals("text/plain", StringComparison.OrdinalIgnoreCase)))
         {
             throw new InvalidOperationException("媒体地址返回了网页内容，当前 Cloudflare 会话可能已失效，请重新验证。");
         }
@@ -146,7 +150,9 @@ public sealed partial class DownloadService
     private static void EnsurePlaylistResponse(HttpResponseMessage response)
     {
         var mediaType = response.Content.Headers.ContentType?.MediaType;
-        if (mediaType is "text/html" or "application/xhtml+xml")
+        if (mediaType is not null &&
+            (mediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase)))
         {
             throw new InvalidOperationException("M3U8 地址返回了网页内容，当前 Cloudflare 会话可能已失效，请重新验证。");
         }
@@ -197,19 +203,28 @@ public sealed partial class DownloadService
 
     private static bool IsLocalOrPrivateHost(string host)
     {
-        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
-            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        var normalized = host.Trim().TrimEnd('.');
+        if (string.IsNullOrEmpty(normalized) ||
+            normalized.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        if (!IPAddress.TryParse(host, out var address))
+        if (!IPAddress.TryParse(normalized, out var address))
         {
             return false;
         }
 
-        if (IPAddress.IsLoopback(address))
+        if (address.IsIPv4MappedToIPv6)
+        {
+            address = address.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(address) ||
+            address.Equals(IPAddress.Any) ||
+            address.Equals(IPAddress.IPv6Any))
         {
             return true;
         }
@@ -217,7 +232,9 @@ public sealed partial class DownloadService
         var bytes = address.GetAddressBytes();
         if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
         {
-            return bytes[0] == 10 ||
+            return bytes[0] == 0 ||
+                   bytes[0] == 10 ||
+                   bytes[0] == 127 ||
                    (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) ||
                    (bytes[0] == 192 && bytes[1] == 168) ||
                    (bytes[0] == 169 && bytes[1] == 254);

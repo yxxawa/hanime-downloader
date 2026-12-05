@@ -32,22 +32,6 @@ public partial class MainWindow
         return new DownloadRetryPolicy(maxAttempts: Math.Clamp(_settings.MaxRetries + 1, 1, 9));
     }
 
-    private void DownloadButton_OnClick(object sender, RoutedEventArgs e)
-    {
-        if (DownloadButton.IsEnabled is false)
-        {
-            return;
-        }
-
-        if (SourcesList.SelectedItem is not VideoSource source)
-        {
-            StatusText.Text = "请先选择一个视频源。";
-            return;
-        }
-
-        QueueVideoSource(source, startImmediately: true);
-    }
-
     private async Task<bool> DownloadSourceAsync(VideoSource source, string? title, CancellationToken cancellationToken = default, DownloadQueueItem? queueItem = null, bool isRetry = false)
     {
         if (_downloadService is null)
@@ -149,8 +133,14 @@ public partial class MainWindow
 
             StatusText.Text = $"正在下载到: {targetPath}";
             var lastQueueProgressText = string.Empty;
+            var progressClosed = false;
             var progress = new Progress<DownloadProgressInfo>(info =>
             {
+                if (progressClosed || (queueItem is not null && queueItem.QueueState != DownloadQueueState.Downloading))
+                {
+                    return;
+                }
+
                 var displaySpeed = info.IsWaitingForData ? 0 : (info.InstantBytesPerSecond > 0 ? info.InstantBytesPerSecond : info.BytesPerSecond);
                 var speedText = displaySpeed > 0 ? $"{FormatBytes((long)displaySpeed)}/s" : "0 B/s";
                 var remainingText = info.EstimatedRemaining is TimeSpan remaining ? $"剩余 {FormatDuration(remaining)}" : string.Empty;
@@ -178,7 +168,14 @@ public partial class MainWindow
 
             });
 
-            targetPath = await downloadService.DownloadAsync(source.Url, targetPath, progress, mediaType, cancellationToken, preloadedPlaylist, source.Quality);
+            try
+            {
+                targetPath = await downloadService.DownloadAsync(source.Url, targetPath, progress, mediaType, cancellationToken, preloadedPlaylist, source.Quality);
+            }
+            finally
+            {
+                progressClosed = true;
+            }
             if (queueItem is not null)
             {
                 SetQueueItemVisualState(queueItem, DownloadQueueState.Finalizing, "收尾", "写入历史", showProgress: true, progressValue: 100);
@@ -243,7 +240,8 @@ public partial class MainWindow
             LogError("download", $"磁盘空间不足: {targetPath}");
             return false;
         }
-        catch (Exception ex) when (IsCloudflareSessionError(ex) && IsSiteHostUrl(source.Url))
+        catch (Exception ex) when (IsCloudflareSessionError(ex) &&
+                                   (IsSiteHostUrl(source.Url) || ex is CloudflareChallengeException || ex is not HttpRequestException))
         {
             if (queueItem is not null)
             {
@@ -254,13 +252,27 @@ public partial class MainWindow
             var restored = await EnsureVerifiedSessionAsync("下载过程中检测到 Cloudflare 会话失效，正在自动恢复...", cancellationToken, ex, fallbackRequestUrl: source.Url);
             if (!isRetry && restored && queueItem is not null)
             {
-                var refreshed = await ResolveQueueItemSourceAsync(queueItem, cancellationToken);
+                var refreshed = await ResolveQueueItemSourceAsync(queueItem, cancellationToken, forceRefresh: true);
                 if (refreshed is not null)
                 {
                     return await DownloadSourceAsync(refreshed, queueItem.Title, cancellationToken, queueItem, isRetry: true);
                 }
             }
-            StatusText.Text = $"下载失败: {ex.Message}";
+            if (queueItem is not null)
+            {
+                if (!restored)
+                {
+                    SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                    RequestQueuePause();
+                }
+                else
+                {
+                    SetQueueItemVisualState(queueItem, DownloadQueueState.Error, "失败", "重新解析视频源失败");
+                }
+                _queueRunCurrentProgress = 0;
+                UpdateQueueRuntimeSummaryUi();
+            }
+            StatusText.Text = !restored ? "站点验证未完成，已暂停下载队列。" : $"下载失败: {ex.Message}";
             LogError("download", $"下载失败: {targetPath}", ex);
             return false;
         }
@@ -277,18 +289,48 @@ public partial class MainWindow
                     return await CreateDownloadRetryPolicy().ExecuteAsync(async (_, token) =>
                     {
                         VideoSource? refreshed;
-                        if (queueItem is not null)
+                        try
                         {
-                            refreshed = await ResolveQueueItemSourceAsync(queueItem, token, forceRefresh: true);
+                            if (queueItem is not null)
+                            {
+                                refreshed = await ResolveQueueItemSourceAsync(queueItem, token, forceRefresh: true);
+                            }
+                            else if (!string.IsNullOrWhiteSpace(videoId))
+                            {
+                                var details = await GetOrLoadVideoDetailsAsync(videoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources, token, forceRefresh: true);
+                                refreshed = details?.Sources.OrderByDescending(item => item.Quality).FirstOrDefault();
+                            }
+                            else
+                            {
+                                refreshed = null;
+                            }
                         }
-                        else if (!string.IsNullOrWhiteSpace(videoId))
+                        catch (Exception resolveEx) when (IsCloudflareSessionError(resolveEx))
                         {
-                            var details = await GetOrLoadVideoDetailsAsync(videoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources, token, forceRefresh: true);
-                            refreshed = details?.Sources.OrderByDescending(item => item.Quality).FirstOrDefault();
-                        }
-                        else
-                        {
-                            refreshed = null;
+                            if (queueItem is not null)
+                            {
+                                SetQueueItemVisualState(queueItem, DownloadQueueState.Verifying, "重验", "等待重验", showProgress: true, isProgressIndeterminate: true);
+                                UpdateQueueRuntimeSummaryUi();
+                            }
+
+                            var restored = await EnsureVerifiedSessionAsync("重新解析视频源时检测到 Cloudflare 验证，正在自动恢复...", token, resolveEx);
+                            if (!restored)
+                            {
+                                if (queueItem is not null)
+                                {
+                                    SetQueueItemVisualState(queueItem, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                                    RequestQueuePause();
+                                    UpdateQueueRuntimeSummaryUi();
+                                }
+                                return false;
+                            }
+
+                            refreshed = queueItem is not null
+                                ? await ResolveQueueItemSourceAsync(queueItem, token, forceRefresh: true)
+                                : !string.IsNullOrWhiteSpace(videoId)
+                                    ? (await GetOrLoadVideoDetailsAsync(videoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources, token, forceRefresh: true))
+                                        ?.Sources.OrderByDescending(item => item.Quality).FirstOrDefault()
+                                    : null;
                         }
 
                         if (refreshed is null)
@@ -300,6 +342,12 @@ public partial class MainWindow
                         var downloaded = await DownloadSourceAsync(refreshed, queueItem?.Title ?? title, token, queueItem, isRetry: true);
                         if (!downloaded && !token.IsCancellationRequested)
                         {
+                            // 非瞬时本地错误（如磁盘空间不足）不再包装成 IOException 重复重试 9 次。
+                            if (queueItem is not null && queueItem.QueueStatusText is "磁盘空间不足" or "目标文件已存在")
+                            {
+                                return false;
+                            }
+
                             throw new IOException("重新解析后的下载仍然失败。");
                         }
 
@@ -317,6 +365,12 @@ public partial class MainWindow
                     StatusText.Text = "下载已暂停。";
                     return false;
                 }
+            }
+            if (queueItem is not null)
+            {
+                SetQueueItemVisualState(queueItem, DownloadQueueState.Error, "失败", "媒体链接已过期");
+                _queueRunCurrentProgress = 0;
+                UpdateQueueRuntimeSummaryUi();
             }
             StatusText.Text = $"下载失败: {ex.Message}";
             LogError("download", $"下载失败: {targetPath}", ex);
@@ -356,6 +410,25 @@ public partial class MainWindow
             string.Equals(DownloadService.GetTransportStreamOutputPath(other), transportStreamPath, StringComparison.OrdinalIgnoreCase);
         return _activeDownloadTargets.Any(pair => !ReferenceEquals(pair.Key, except) && SameStem(pair.Value)) ||
                _downloadQueue.Any(item => !ReferenceEquals(item, except) && SameStem(item.TargetPath));
+    }
+
+    private string ReserveUniqueQueueTargetPath(string preferredPath, DownloadQueueItem? except, HashSet<string>? extraReservedStems = null)
+    {
+        var directory = Path.GetDirectoryName(preferredPath)!;
+        var stem = Path.GetFileNameWithoutExtension(preferredPath);
+        var extension = Path.GetExtension(preferredPath);
+        for (var number = 1; ; number++)
+        {
+            var suffix = $" ({number})";
+            var path = number == 1 ? preferredPath : Path.Combine(directory, stem[..Math.Min(stem.Length, 180 - suffix.Length)] + suffix + extension);
+            var stemKey = DownloadService.GetTransportStreamOutputPath(path);
+            var alreadyReserved = extraReservedStems?.Contains(stemKey) == true;
+            if (!alreadyReserved && !IsDownloadPathReferenced(path, except))
+            {
+                extraReservedStems?.Add(stemKey);
+                return path;
+            }
+        }
     }
 
     private string ChooseAvailableDownloadPath(string preferredPath, DownloadQueueItem? queueItem)

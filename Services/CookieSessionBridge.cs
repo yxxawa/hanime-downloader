@@ -7,19 +7,20 @@ namespace Hanime1Downloader.CSharp.Services;
 public sealed class CookieSessionBridge
 {
     private readonly SiteSessionContext _session;
-    private readonly string _defaultDomain;
+    private readonly string _configuredDomain;
 
     public CookieSessionBridge(string siteHost = "hanime1.me") : this(new SiteSessionContext(siteHost)) { }
 
     public CookieSessionBridge(SiteSessionContext session)
     {
         _session = session;
-        _defaultDomain = $".{session.BaseUri.Host}";
+        _configuredDomain = $".{session.BaseUri.Host}";
     }
 
     public async Task<IReadOnlyList<BrowserCookieRecord>> ExportCookiesAsync(CoreWebView2CookieManager cookieManager)
     {
         var cookies = await cookieManager.GetCookiesAsync(string.Empty);
+        var currentHost = _session.BaseUri.Host;
         return cookies
             // 保留已知站点别名的 Cookie 原始域，仍排除第三方 Cookie。
             .Where(cookie => _session.IsTrustedCookieDomain(cookie.Domain))
@@ -27,7 +28,7 @@ public sealed class CookieSessionBridge
             {
                 Name = cookie.Name,
                 Value = cookie.Value,
-                Domain = string.IsNullOrWhiteSpace(cookie.Domain) ? _defaultDomain : cookie.Domain,
+                Domain = string.IsNullOrWhiteSpace(cookie.Domain) ? currentHost : cookie.Domain,
                 Path = string.IsNullOrWhiteSpace(cookie.Path) ? "/" : cookie.Path,
                 IsSecure = cookie.IsSecure,
                 IsHttpOnly = cookie.IsHttpOnly,
@@ -92,6 +93,8 @@ public sealed class CookieSessionBridge
 
     private string NormalizeDomain(string? domain)
     {
-        return string.IsNullOrWhiteSpace(domain) ? _defaultDomain : domain.StartsWith('.') ? domain : $".{domain}";
+        // 保留原始 host-only 与带前导点域的语义，避免将 host-only 会话 Cookie 放宽为通配子域；
+        // 历史无域缓存仍归属初始配置域（不随重定向漂移）。
+        return string.IsNullOrWhiteSpace(domain) ? _configuredDomain : domain.Trim();
     }
 }

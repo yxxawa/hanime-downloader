@@ -3,19 +3,28 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace Hanime1Downloader.CSharp.Services;
 
 public sealed partial class DownloadService
 {
+    [DllImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDiskFreeSpaceEx(
+        string lpDirectoryName,
+        out ulong lpFreeBytesAvailable,
+        out ulong lpTotalNumberOfBytes,
+        out ulong lpTotalNumberOfFreeBytes);
+
     private sealed record ResumeMetadata(string RequestUrl, string ResponseUrl, string EntityTag, long? TotalBytes);
+    private sealed record MediaWriteOutcome(long BytesReceived, long? TotalBytes, ResumeMetadata? ActiveResume);
 
     internal static string GetResumeMetadataPath(string temporaryPath) => temporaryPath + ".resume.tmp";
 
     private async Task DownloadSingleAttemptAsync(
         Uri uri,
-        string finalPath,
         string tmpPath,
         IProgress<DownloadProgressInfo>? progress,
         int attempt,
@@ -35,35 +44,73 @@ public sealed partial class DownloadService
             ReportProgress(progress, speedWindow, resume is null ? 0 : existingBytes, resume?.TotalBytes, startedAt);
         }
 
-        using var request = CreateRequest(HttpMethod.Get, uri, resume is null ? null : existingBytes, null);
-        if (resume is not null)
+        MediaWriteOutcome outcome;
+        using (var request = CreateRequest(HttpMethod.Get, uri, resume is null ? null : existingBytes, null))
         {
-            request.Headers.IfRange = new RangeConditionHeaderValue(EntityTagHeaderValue.Parse(resume.EntityTag));
-        }
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (resume is not null)
+            {
+                request.Headers.IfRange = new RangeConditionHeaderValue(EntityTagHeaderValue.Parse(resume.EntityTag));
+            }
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            ValidateHttpUrl(GetEffectiveRequestUri(response, uri).AbsoluteUri);
 
-        if (resume is not null &&
-            (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
-             (response.StatusCode == HttpStatusCode.PartialContent && !CanAppend(response, uri, resume, existingBytes))))
-        {
-            // 416 的长度不是内容身份；同长的不同版本也可能得到 416。校验不过时发起完整请求。
-            AppLogger.Info("download", $"断点未通过校验，重新下载: {uri}");
-            response.Dispose();
-            File.Delete(metadataPath);
-            using var restart = CreateRequest(HttpMethod.Get, uri, null, null);
-            using var restarted = await _httpClient.SendAsync(restart, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            await WriteMediaResponseAsync(restarted, uri, tmpPath, metadataPath, 0, speedWindow, startedAt, progress, cancellationToken);
-        }
-        else
-        {
-            var appendAt = resume is not null && response.StatusCode == HttpStatusCode.PartialContent ? existingBytes : 0;
-            await WriteMediaResponseAsync(response, uri, tmpPath, metadataPath, appendAt, speedWindow, startedAt, progress, cancellationToken);
+            if (resume is not null &&
+                (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
+                 (response.StatusCode == HttpStatusCode.PartialContent && !CanAppend(response, uri, resume, existingBytes))))
+            {
+                // 416 的长度不是内容身份；同长的不同版本也可能得到 416。校验不过时发起完整请求。
+                AppLogger.Info("download", $"断点未通过校验，重新下载: {uri}");
+                response.Dispose();
+                TryDelete(metadataPath);
+                using var restart = CreateRequest(HttpMethod.Get, uri, null, null);
+                using var restarted = await _httpClient.SendAsync(restart, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                ValidateHttpUrl(GetEffectiveRequestUri(restarted, uri).AbsoluteUri);
+                outcome = await WriteMediaResponseAsync(restarted, uri, tmpPath, metadataPath, 0, null, speedWindow, startedAt, progress, cancellationToken);
+            }
+            else
+            {
+                var appendAt = resume is not null && response.StatusCode == HttpStatusCode.PartialContent ? existingBytes : 0;
+                var activeResume = appendAt > 0 ? resume : null;
+                outcome = await WriteMediaResponseAsync(response, uri, tmpPath, metadataPath, appendAt, activeResume, speedWindow, startedAt, progress, cancellationToken);
+            }
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        RejectReparsePoint(finalPath);
-        File.Move(tmpPath, finalPath, overwrite: false);
-        TryDelete(metadataPath);
+        // 支持服务端按分段上限返回 206 Partial Content（RFC 9110）：顺次继续拉取后续区间而不计入失败重试。
+        while (outcome.TotalBytes is long expectedTotal && outcome.BytesReceived < expectedTotal)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var chunkRequest = CreateRequest(HttpMethod.Get, uri, outcome.BytesReceived, null);
+            if (outcome.ActiveResume is { } activeResume)
+            {
+                chunkRequest.Headers.IfRange = new RangeConditionHeaderValue(EntityTagHeaderValue.Parse(activeResume.EntityTag));
+            }
+
+            using var chunkResponse = await _httpClient.SendAsync(chunkRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            ValidateHttpUrl(GetEffectiveRequestUri(chunkResponse, uri).AbsoluteUri);
+            if (chunkResponse.StatusCode != HttpStatusCode.PartialContent ||
+                (outcome.ActiveResume is not null && !CanAppend(chunkResponse, uri, outcome.ActiveResume, outcome.BytesReceived)))
+            {
+                throw new IOException("分段续传期间媒体资源发生变化或服务端未返回 206，需重新下载。");
+            }
+
+            var nextOutcome = await WriteMediaResponseAsync(
+                chunkResponse,
+                uri,
+                tmpPath,
+                metadataPath,
+                outcome.BytesReceived,
+                outcome.ActiveResume,
+                speedWindow,
+                startedAt,
+                progress,
+                cancellationToken);
+            if (nextOutcome.BytesReceived <= outcome.BytesReceived)
+            {
+                throw new IOException("分段续传未收到新数据，终止当前尝试。");
+            }
+
+            outcome = nextOutcome;
+        }
     }
 
     private static ResumeMetadata? TryReadResumeMetadata(string path, Uri uri, long existingBytes)
@@ -111,12 +158,13 @@ public sealed partial class DownloadService
         }
     }
 
-    private async Task WriteMediaResponseAsync(
+    private async Task<MediaWriteOutcome> WriteMediaResponseAsync(
         HttpResponseMessage response,
         Uri uri,
         string tmpPath,
         string metadataPath,
         long appendAt,
+        ResumeMetadata? currentResume,
         SpeedWindow speedWindow,
         DateTime startedAt,
         IProgress<DownloadProgressInfo>? progress,
@@ -150,11 +198,12 @@ public sealed partial class DownloadService
         var metadata = appendAt == 0 && IsStrongEntityTag(tag)
             ? new ResumeMetadata(uri.AbsoluteUri, GetEffectiveRequestUri(response, uri).AbsoluteUri, tag!.Tag, totalBytes)
             : null;
-        await ReadMediaStreamAsync(response, tmpPath, metadataPath, metadata, appendAt, speedWindow, startedAt,
+        var finalBytes = await ReadMediaStreamAsync(response, tmpPath, metadataPath, metadata, appendAt, speedWindow, startedAt,
             progress, cancellationToken, totalBytes, responseEnd);
+        return new MediaWriteOutcome(finalBytes, totalBytes, metadata ?? currentResume);
     }
 
-    private async Task ReadMediaStreamAsync(
+    private async Task<long> ReadMediaStreamAsync(
         HttpResponseMessage response,
         string tmpPath,
         string metadataPath,
@@ -178,7 +227,7 @@ public sealed partial class DownloadService
             if (!append)
             {
                 // 先移除旧标识，截断数据后再保存新标识，避免旧字节被当作新资源的断点。
-                File.Delete(metadataPath);
+                TryDelete(metadataPath);
             }
             await using var output = new FileStream(tmpPath, append ? FileMode.Append : FileMode.Create,
                 FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
@@ -215,7 +264,10 @@ public sealed partial class DownloadService
             }
 
             await output.FlushAsync(cancellationToken);
-            if (totalBytes is long expectedLength && bytesReceived != expectedLength)
+            var expectedEnd = response.StatusCode == HttpStatusCode.PartialContent && responseEnd is long chunkEnd
+                ? chunkEnd
+                : totalBytes;
+            if (expectedEnd is long expectedLength && bytesReceived != expectedLength)
             {
                 throw new IOException($"下载流提前结束：收到 {bytesReceived} 字节，预期 {expectedLength} 字节。");
             }
@@ -224,6 +276,7 @@ public sealed partial class DownloadService
                 throw new IOException("媒体服务器没有返回可保存的数据。");
             }
             ReportProgress(progress, speedWindow, bytesReceived, totalBytes, startedAt);
+            return bytesReceived;
         }
         catch
         {
@@ -242,9 +295,18 @@ public sealed partial class DownloadService
         long available;
         try
         {
-            var drive = new DriveInfo(Path.GetPathRoot(tmpPath)!);
-            if (!drive.IsReady) return;
-            available = drive.AvailableFreeSpace;
+            var targetDirectory = Path.GetDirectoryName(tmpPath);
+            if (!string.IsNullOrWhiteSpace(targetDirectory) &&
+                GetDiskFreeSpaceEx(targetDirectory, out var freeBytesAvailable, out _, out _))
+            {
+                available = freeBytesAvailable > long.MaxValue ? long.MaxValue : (long)freeBytesAvailable;
+            }
+            else
+            {
+                var drive = new DriveInfo(Path.GetPathRoot(tmpPath)!);
+                if (!drive.IsReady) return;
+                available = drive.AvailableFreeSpace;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {

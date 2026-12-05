@@ -94,26 +94,30 @@ public static class M3u8PlaylistParser
 
             if (pendingVariant is not null)
             {
-                if (TryResolveUri(playlistUri, line, out var variantUri))
+                if (!TryResolveUri(playlistUri, line, out var variantUri))
                 {
-                    variants.Add(new M3u8Variant(
-                        variantUri,
-                        pendingVariant.Bandwidth,
-                        pendingVariant.Width,
-                        pendingVariant.Height,
-                        pendingVariant.Codecs));
+                    throw new InvalidDataException($"M3U8 变体地址无效: {line}");
                 }
+
+                variants.Add(new M3u8Variant(
+                    variantUri,
+                    pendingVariant.Bandwidth,
+                    pendingVariant.Width,
+                    pendingVariant.Height,
+                    pendingVariant.Codecs));
                 pendingVariant = null;
                 continue;
             }
 
-            if (TryResolveUri(playlistUri, line, out var segmentUri))
+            if (!TryResolveUri(playlistUri, line, out var segmentUri))
             {
-                segments.Add(new M3u8Segment(segmentUri, pendingDuration, segmentIndex++, pendingByteRange, currentKey));
-                previousByteRange = pendingByteRange;
-                pendingDuration = 0;
-                pendingByteRange = null;
+                throw new InvalidDataException($"M3U8 分片地址无效: {line}");
             }
+
+            segments.Add(new M3u8Segment(segmentUri, pendingDuration, segmentIndex++, pendingByteRange, currentKey));
+            previousByteRange = pendingByteRange;
+            pendingDuration = 0;
+            pendingByteRange = null;
         }
 
         if (variants.Count == 0 && segments.Count == 0)
@@ -221,14 +225,23 @@ public static class M3u8PlaylistParser
             throw new InvalidDataException($"M3U8 BYTERANGE 无效: {raw}");
         }
 
-        long? offset = null;
-        if (parts.Length == 2 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedOffset) && parsedOffset >= 0)
+        long offset;
+        if (parts.Length == 2)
         {
+            if (!long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedOffset) || parsedOffset < 0)
+            {
+                throw new InvalidDataException($"M3U8 BYTERANGE 偏移无效: {raw}");
+            }
+
             offset = parsedOffset;
         }
         else if (previous is not null)
         {
-            offset = previous.Offset + previous.Length;
+            offset = checked((previous.Offset ?? 0) + previous.Length);
+        }
+        else
+        {
+            offset = 0;
         }
 
         return new M3u8ByteRange(length, offset);

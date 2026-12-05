@@ -12,7 +12,13 @@ public static class BrowserIdentity
             return DefaultUserAgent;
         }
 
-        var majorVersion = normalizedVersion.Split('.', StringSplitOptions.RemoveEmptyEntries)[0];
+        var parts = normalizedVersion.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            return DefaultUserAgent;
+        }
+
+        var majorVersion = parts[0];
         return $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{majorVersion}.0.0.0 Safari/537.36 Edg/{normalizedVersion}";
     }
 
@@ -24,7 +30,13 @@ public static class BrowserIdentity
             return "\"Microsoft Edge\";v=\"147\", \"Chromium\";v=\"147\", \"Not=A?Brand\";v=\"24\"";
         }
 
-        var majorVersion = normalizedVersion.Split('.', StringSplitOptions.RemoveEmptyEntries)[0];
+        var parts = normalizedVersion.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            return "\"Microsoft Edge\";v=\"147\", \"Chromium\";v=\"147\", \"Not=A?Brand\";v=\"24\"";
+        }
+
+        var majorVersion = parts[0];
         return $"\"Microsoft Edge\";v=\"{majorVersion}\", \"Chromium\";v=\"{majorVersion}\", \"Not=A?Brand\";v=\"24\"";
     }
 

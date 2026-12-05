@@ -38,6 +38,7 @@ internal static partial class Program
             CheckDiskSpaceAsync().GetAwaiter().GetResult();
             CheckHlsAsync().GetAwaiter().GetResult();
             CheckStreamingHlsAsync().GetAwaiter().GetResult();
+            CheckAuditFixesAsync().GetAwaiter().GetResult();
             if (!CheckWpfQueue()) return 1;
             Console.WriteLine($"TOTAL: {_passed} offline download and WPF queue assertions passed.");
             return 0;
@@ -290,6 +291,7 @@ internal static partial class Program
                 await CheckContextMenusAsync();
                 await CheckQueueDetailNamingAsync();
                 await CheckQueuePersistenceAsync();
+                await CheckPostRestartQueueVerificationAndConcurrencyAsync();
                 succeeded = true;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }

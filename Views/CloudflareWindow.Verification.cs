@@ -34,14 +34,21 @@ public partial class CloudflareWindow
         _nextRecoveryCheckAt = DateTime.MinValue;
         _autoCompleteWhenReady = false;
         FinishButton.IsEnabled = false;
-        using var registration = token.Register(() => Dispatcher.BeginInvoke(new Action(() =>
+        void CancelVerificationUi()
         {
             if (!ReferenceEquals(_verificationCompletionSource, completion) || completion.Task.IsCompleted) return;
             _pollTimer.Stop();
             _autoCompleteWhenReady = false;
             completion.TrySetResult(false);
-            Hide();
-        })));
+            if (!_disposed) Hide();
+        }
+        using var registration = token.Register(() =>
+        {
+            if (Dispatcher.CheckAccess())
+                CancelVerificationUi();
+            else
+                Dispatcher.BeginInvoke(new Action(CancelVerificationUi));
+        });
         try
         {
             if (showImmediately)
@@ -54,7 +61,11 @@ public partial class CloudflareWindow
             await EnsureInitializedAsync().WaitAsync(token);
             token.ThrowIfCancellationRequested();
             if (completion.Task.IsCompleted) return await completion.Task;
-            if (Browser.CoreWebView2 is null) { completion.TrySetResult(false); return false; }
+            if (Browser.CoreWebView2 is null)
+            {
+                if (completion.TrySetResult(false) && !_disposed) Hide();
+                return false;
+            }
             if (forceRefresh) await ClearHanimeCookiesAsync(token);
             token.ThrowIfCancellationRequested();
             FinishButton.IsEnabled = true;
@@ -141,10 +152,10 @@ public partial class CloudflareWindow
         }
     }
 
-    /// <summary>用户正在通过验证窗口手动验证（窗口可见且等待用户完成）。</summary>
+    /// <summary>当前存在活跃的验证会话（含隐藏宽限期与前台手动验证，阻止并发业务导航干扰）。</summary>
     private bool IsActiveVerification()
     {
-        return IsVisible && _verificationCompletionSource is not null && !_verificationCompletionSource.Task.IsCompleted;
+        return _verificationCompletionSource is not null && !_verificationCompletionSource.Task.IsCompleted;
     }
 
     private async void OnDomContentLoaded(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
@@ -168,6 +179,11 @@ public partial class CloudflareWindow
         {
             _navigationPending = false;
             _navigationStatusCode = e.HttpStatusCode;
+            // 同文档导航（#hash / pushState）不会再触发 DOMContentLoaded；成功完成时恢复文档就绪标记。
+            if (e.IsSuccess && _readyDocumentNavigationId is null)
+            {
+                _readyDocumentNavigationId = e.NavigationId;
+            }
         }
         if (!e.IsSuccess || Browser.CoreWebView2 is null)
         {

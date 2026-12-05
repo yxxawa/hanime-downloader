@@ -64,9 +64,14 @@ public sealed class DownloadRetryPolicy
             return !cancellationToken.IsCancellationRequested;
         }
 
-        if (exception is TimeoutException or IOException)
+        if (exception is TimeoutException)
         {
             return true;
+        }
+
+        if (exception is IOException ioException)
+        {
+            return !IsNonTransientLocalIoException(ioException);
         }
 
         if (exception is HttpRequestException httpException)
@@ -75,6 +80,26 @@ public sealed class DownloadRetryPolicy
         }
 
         return false;
+    }
+
+    private static bool IsNonTransientLocalIoException(IOException exception)
+    {
+        if (exception is PathTooLongException or DirectoryNotFoundException or DriveNotFoundException or FileNotFoundException)
+        {
+            return true;
+        }
+
+        // Win32 HRESULTs for deterministic local filesystem failures (disk full, file already exists).
+        var win32Error = exception.HResult & 0xFFFF;
+        if (win32Error is 39 /* ERROR_HANDLE_DISK_FULL */
+            or 80 /* ERROR_FILE_EXISTS */
+            or 112 /* ERROR_DISK_FULL */
+            or 183 /* ERROR_ALREADY_EXISTS */)
+        {
+            return true;
+        }
+
+        return exception.Message.Contains("重解析", StringComparison.Ordinal);
     }
 
     public static bool IsTransientStatus(HttpStatusCode statusCode)

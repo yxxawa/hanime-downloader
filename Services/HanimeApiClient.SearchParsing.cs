@@ -126,7 +126,7 @@ public sealed partial class HanimeApiClient
     private static int ParseCurrentPage(HtmlDocument doc, int fallbackPage)
     {
         var currentNode = doc.DocumentNode.SelectSingleNode("//ul[contains(@class, 'pagination')]//*[contains(@class, 'active')]//*[self::a or self::span][contains(@class, 'page-link')]")
-                         ?? doc.DocumentNode.SelectSingleNode("//ul[contains(@class, 'pagination')]//*[contains(@class, 'active') and self::a or self::span][contains(@class, 'page-link')]");
+                         ?? doc.DocumentNode.SelectSingleNode("//ul[contains(@class, 'pagination')]//*[contains(@class, 'active') and (self::a or self::span)][contains(@class, 'page-link')]");
         if (currentNode is not null)
         {
             var currentText = HtmlEntity.DeEntitize(currentNode.InnerText ?? string.Empty).Trim();
@@ -186,14 +186,27 @@ public sealed partial class HanimeApiClient
         var paginationLinks = doc.DocumentNode.SelectNodes("//ul[contains(@class, 'pagination')]//a[@href]")?.ToList() ?? [];
         foreach (var link in paginationLinks)
         {
+            var parentClass = link.ParentNode?.GetAttributeValue("class", string.Empty) ?? string.Empty;
+            var className = link.GetAttributeValue("class", string.Empty);
+            if (parentClass.Contains("disabled", StringComparison.OrdinalIgnoreCase) ||
+                className.Contains("disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             var text = HtmlEntity.DeEntitize(link.InnerText ?? string.Empty).Trim();
             var href = link.GetAttributeValue("href", string.Empty);
-            var className = link.GetAttributeValue("class", string.Empty);
             var rel = link.GetAttributeValue("rel", string.Empty);
             var pageMatch = PageNumberRegex().Match(href);
-            if (pageMatch.Success && int.TryParse(pageMatch.Groups[1].Value, out var pageNumber) && pageNumber > currentPage)
+            if (pageMatch.Success && int.TryParse(pageMatch.Groups[1].Value, out var pageNumber))
             {
-                return true;
+                if (pageNumber > currentPage)
+                {
+                    return true;
+                }
+
+                // 明确指向当前页或更早页（如上一页 / 第 1 页）的链接不能视作下一页。
+                continue;
             }
 
             if (NextPageTextRegex().IsMatch(text) ||

@@ -57,10 +57,11 @@ public sealed partial class DownloadService
         {
             using var request = requestFactory();
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            var effectiveUri = ValidateHttpUrl(GetEffectiveRequestUri(response, request.RequestUri!).AbsoluteUri);
             response.EnsureSuccessStatusCode();
             validateResponse(response);
             var bytes = await ReadBufferedResponseAsync(response, token);
-            return (bytes, GetEffectiveRequestUri(response, request.RequestUri!));
+            return (bytes, effectiveUri);
         }, cancellationToken);
     }
 

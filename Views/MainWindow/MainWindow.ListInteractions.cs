@@ -26,6 +26,33 @@ namespace Hanime1Downloader.CSharp;
 public partial class MainWindow
 {
 
+    private void ResetDragSelectionState(ListBox? listBox = null)
+    {
+        var capturedList = listBox ?? _dragSelectList;
+        if (capturedList?.IsMouseCaptured == true)
+        {
+            capturedList.ReleaseMouseCapture();
+        }
+        if (_dragSelectList is not null && !ReferenceEquals(_dragSelectList, capturedList) && _dragSelectList.IsMouseCaptured)
+        {
+            _dragSelectList.ReleaseMouseCapture();
+        }
+
+        _isDragSelecting = false;
+        _dragSelectList = null;
+        _dragSelectStartIndex = -1;
+        _dragSelectExtendSelection = false;
+        _dragSelectInitialItems.Clear();
+        _queueCtrlSelectMode = false;
+        _queueCtrlClickedItem = null;
+        _queueDragItems = null;
+    }
+
+    private void ListBox_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        ResetDragSelectionState(sender as ListBox);
+    }
+
     private void ListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not ListBox listBox) return;
@@ -52,10 +79,7 @@ public partial class MainWindow
                     return;
                 }
 
-                _queueCtrlSelectMode = false;
-                _queueCtrlClickedItem = null;
-                _dragSelectExtendSelection = false;
-                _dragSelectInitialItems.Clear();
+                ResetDragSelectionState(listBox);
                 if (!DownloadQueueList.SelectedItems.Contains(queueItem))
                 {
                     DownloadQueueList.SelectedItem = queueItem;
@@ -96,13 +120,30 @@ public partial class MainWindow
             return;
         }
 
-        if (e.LeftButton != MouseButtonState.Pressed || _dragSelectList is null || _dragSelectStartIndex < 0) return;
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            if (_isDragSelecting || _dragSelectList is not null)
+            {
+                ResetDragSelectionState(sender as ListBox);
+            }
+            return;
+        }
+
+        if (_dragSelectList is null || _dragSelectStartIndex < 0) return;
         if (sender is not ListBox listBox || !ReferenceEquals(listBox, _dragSelectList)) return;
         var pos = e.GetPosition(listBox);
         if (!_isDragSelecting)
         {
             if (Math.Abs(pos.X - _dragSelectStartPoint.X) < 5 && Math.Abs(pos.Y - _dragSelectStartPoint.Y) < 5) return;
             _isDragSelecting = true;
+            listBox.CaptureMouse();
+        }
+
+        var count = listBox.Items.Count;
+        if (count == 0)
+        {
+            ResetDragSelectionState(listBox);
+            return;
         }
 
         var item = GetListBoxItemAt(listBox, pos);
@@ -110,8 +151,9 @@ public partial class MainWindow
         var endIndex = listBox.Items.IndexOf(item.DataContext);
         if (endIndex < 0) return;
 
-        var start = Math.Min(_dragSelectStartIndex, endIndex);
-        var end = Math.Max(_dragSelectStartIndex, endIndex);
+        var clampedStart = Math.Clamp(_dragSelectStartIndex, 0, count - 1);
+        var start = Math.Min(clampedStart, endIndex);
+        var end = Math.Min(Math.Max(clampedStart, endIndex), count - 1);
 
         listBox.SelectedItems.Clear();
         if (_dragSelectExtendSelection)
@@ -148,14 +190,7 @@ public partial class MainWindow
             e.Handled = true;
         }
 
-        _isDragSelecting = false;
-        _dragSelectList = null;
-        _dragSelectStartIndex = -1;
-        _dragSelectExtendSelection = false;
-        _dragSelectInitialItems.Clear();
-        _queueCtrlSelectMode = false;
-        _queueCtrlClickedItem = null;
-        _queueDragItems = null;
+        ResetDragSelectionState(sender as ListBox);
     }
 
     private static ListBoxItem? GetListBoxItemAt(ListBox listBox, Point position)
@@ -191,7 +226,7 @@ public partial class MainWindow
 
     private void RelatedList_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isDragSelecting)
+        if (_isDragSelecting || RelatedList.SelectedItem is null)
         {
             return;
         }

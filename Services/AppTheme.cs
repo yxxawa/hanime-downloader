@@ -79,29 +79,29 @@ public static class AppTheme
     {
         if (isDark)
         {
-            application.Resources[SystemColors.WindowBrushKey] = new SolidColorBrush(Color.FromRgb(0x1B, 0x24, 0x30));
-            application.Resources[SystemColors.WindowTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xF3, 0xF4, 0xF6));
-            application.Resources[SystemColors.ControlBrushKey] = new SolidColorBrush(Color.FromRgb(0x25, 0x30, 0x41));
-            application.Resources[SystemColors.ControlTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xE5, 0xE7, 0xEB));
-            application.Resources[SystemColors.ScrollBarBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x24, 0x30));
-            application.Resources[SystemColors.MenuBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x24, 0x30));
-            application.Resources[SystemColors.MenuTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xE5, 0xE7, 0xEB));
-            application.Resources[SystemColors.HighlightBrushKey] = new SolidColorBrush(Color.FromRgb(0x16, 0x32, 0x4F));
-            application.Resources[SystemColors.HighlightTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xF3, 0xF4, 0xF6));
-            application.Resources[SystemColors.GrayTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+            application.Resources[SystemColors.WindowBrushKey] = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x20));
+            application.Resources[SystemColors.WindowTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF7));
+            application.Resources[SystemColors.ControlBrushKey] = new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E));
+            application.Resources[SystemColors.ControlTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xE5, 0xE5, 0xEA));
+            application.Resources[SystemColors.ScrollBarBrushKey] = new SolidColorBrush(Color.FromRgb(0x19, 0x19, 0x1B));
+            application.Resources[SystemColors.MenuBrushKey] = new SolidColorBrush(Color.FromRgb(0x26, 0x26, 0x28));
+            application.Resources[SystemColors.MenuTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xE5, 0xE5, 0xEA));
+            application.Resources[SystemColors.HighlightBrushKey] = new SolidColorBrush(Color.FromArgb(0x26, 0x0A, 0x84, 0xFF));
+            application.Resources[SystemColors.HighlightTextBrushKey] = new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF7));
+            application.Resources[SystemColors.GrayTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x8E, 0x8E, 0x93));
         }
         else
         {
             application.Resources[SystemColors.WindowBrushKey] = new SolidColorBrush(Colors.White);
-            application.Resources[SystemColors.WindowTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x11, 0x18, 0x27));
+            application.Resources[SystemColors.WindowTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F));
             application.Resources[SystemColors.ControlBrushKey] = new SolidColorBrush(Colors.White);
-            application.Resources[SystemColors.ControlTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x11, 0x18, 0x27));
-            application.Resources[SystemColors.ScrollBarBrushKey] = new SolidColorBrush(Color.FromRgb(0xF0, 0xF0, 0xF0));
+            application.Resources[SystemColors.ControlTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F));
+            application.Resources[SystemColors.ScrollBarBrushKey] = new SolidColorBrush(Color.FromRgb(0xF5, 0xF5, 0xF7));
             application.Resources[SystemColors.MenuBrushKey] = new SolidColorBrush(Colors.White);
-            application.Resources[SystemColors.MenuTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x11, 0x18, 0x27));
-            application.Resources[SystemColors.HighlightBrushKey] = new SolidColorBrush(Color.FromRgb(0xE8, 0xF3, 0xFF));
-            application.Resources[SystemColors.HighlightTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x11, 0x18, 0x27));
-            application.Resources[SystemColors.GrayTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x6B, 0x72, 0x80));
+            application.Resources[SystemColors.MenuTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F));
+            application.Resources[SystemColors.HighlightBrushKey] = new SolidColorBrush(Color.FromRgb(0xE6, 0xF2, 0xFF));
+            application.Resources[SystemColors.HighlightTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x1D, 0x1D, 0x1F));
+            application.Resources[SystemColors.GrayTextBrushKey] = new SolidColorBrush(Color.FromRgb(0x86, 0x86, 0x8B));
         }
     }
 

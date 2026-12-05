@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.Text;
 
 namespace Hanime1Downloader.CSharp.Services;
 
@@ -15,16 +16,28 @@ public static class AppLogger
     internal static bool IsCloudflareTimingEnabled { get; } = FileLoggingEnabled ||
         string.Equals(Environment.GetEnvironmentVariable("HANIME_CF_TIMING"), "1", StringComparison.Ordinal);
 
-    internal static void CloudflareTiming(string message)
-    {
-        if (IsCloudflareTimingEnabled)
-            _ = Task.Run(() => Write("INFO", "cf-timing", message, null, enabled: true));
-    }
-
     private static readonly string AppLogPath = AppPaths.LogFile;
     private static readonly object SyncRoot = new();
     private static long _currentLogSize = -1;
     private static readonly ConcurrentDictionary<string, DateTime> LastMessageTimes = new(StringComparer.Ordinal);
+    private static readonly ConcurrentQueue<string> TimingQueue = new();
+    private static int _timingDrainActive;
+
+    internal static void CloudflareTiming(string message)
+    {
+        if (!IsCloudflareTimingEnabled)
+        {
+            return;
+        }
+
+        // 在调用线程即刻捕获时间戳并按 FIFO 顺序串行落盘，防止乱序。
+        var line = FormatLine(DateTime.Now, "INFO", "cf-timing", message, null);
+        TimingQueue.Enqueue(line);
+        if (Interlocked.CompareExchange(ref _timingDrainActive, 1, 0) == 0)
+        {
+            _ = Task.Run(DrainTimingQueue);
+        }
+    }
 
     public static void Info(string category, string message)
     {
@@ -33,6 +46,11 @@ public static class AppLogger
 
     public static void InfoThrottled(string category, string message, TimeSpan interval)
     {
+        if (!FileLoggingEnabled)
+        {
+            return;
+        }
+
         if (!ShouldWrite(category, message, interval))
         {
             return;
@@ -66,6 +84,41 @@ public static class AppLogger
         return true;
     }
 
+    private static void DrainTimingQueue()
+    {
+        try
+        {
+            while (true)
+            {
+                while (TimingQueue.TryDequeue(out var line))
+                {
+                    WriteFormattedLine(line);
+                }
+
+                Interlocked.Exchange(ref _timingDrainActive, 0);
+                if (TimingQueue.IsEmpty || Interlocked.CompareExchange(ref _timingDrainActive, 1, 0) != 0)
+                {
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _timingDrainActive, 0);
+        }
+    }
+
+    private static string FormatLine(DateTime timestamp, string level, string category, string message, Exception? exception)
+    {
+        var text = $"[{timestamp:yyyy/MM/dd HH:mm:ss}] [{level}] [{category}] {message}{Environment.NewLine}";
+        if (exception is not null)
+        {
+            text += exception + Environment.NewLine;
+        }
+
+        return text + Environment.NewLine;
+    }
+
     private static void Write(string level, string category, string message, Exception? exception, bool enabled = false)
     {
         if (!FileLoggingEnabled && !enabled)
@@ -73,14 +126,14 @@ public static class AppLogger
             return;
         }
 
+        WriteFormattedLine(FormatLine(DateTime.Now, level, category, message, exception));
+    }
+
+    private static void WriteFormattedLine(string payload)
+    {
         try
         {
-            var text = $"[{DateTime.Now:yyyy/MM/dd HH:mm:ss}] [{level}] [{category}] {message}{Environment.NewLine}";
-            if (exception is not null)
-            {
-                text += exception + Environment.NewLine;
-            }
-
+            var payloadBytes = Encoding.UTF8.GetByteCount(payload);
             lock (SyncRoot)
             {
                 if (_currentLogSize < 0)
@@ -95,8 +148,8 @@ public static class AppLogger
                     _currentLogSize = 0;
                 }
 
-                File.AppendAllText(AppLogPath, text + Environment.NewLine);
-                _currentLogSize += text.Length + Environment.NewLine.Length;
+                File.AppendAllText(AppLogPath, payload, Encoding.UTF8);
+                _currentLogSize += payloadBytes;
             }
         }
         catch

@@ -4,6 +4,8 @@ using Microsoft.Web.WebView2.Core;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Windows;
@@ -104,9 +106,16 @@ public partial class CloudflareWindow
         }
         finally
         {
-            core.NavigationStarting -= HandleNavigationStarting;
-            core.DOMContentLoaded -= HandleDomReady;
-            core.NavigationCompleted -= HandleNavigationCompleted;
+            try
+            {
+                core.NavigationStarting -= HandleNavigationStarting;
+                core.DOMContentLoaded -= HandleDomReady;
+                core.NavigationCompleted -= HandleNavigationCompleted;
+            }
+            catch
+            {
+                // WebView2 已释放时忽略 COM 退订异常，确保 _fetchLock 必被释放。
+            }
             _fetchLock.Release();
         }
     }
@@ -118,9 +127,16 @@ public partial class CloudflareWindow
             throw new InvalidOperationException("页面已离开当前请求或当前站点，已忽略旧响应。");
     }
 
-    private static bool IsSameDocumentRequest(Uri target, string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var actual) &&
-        Uri.Compare(target, actual, UriComponents.HttpRequestUrl, UriFormat.UriEscaped, StringComparison.Ordinal) == 0;
+    private static bool IsSameDocumentRequest(Uri target, string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var actual))
+        {
+            return false;
+        }
+
+        return Uri.Compare(target, actual, UriComponents.HttpRequestUrl, UriFormat.UriEscaped, StringComparison.Ordinal) == 0 ||
+               Uri.Compare(target, actual, UriComponents.HttpRequestUrl, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
+    }
 
     /// <summary>
     /// 启动时静默复用浏览器里已有的 Cloudflare 会话（窗口保持隐藏）。
@@ -130,7 +146,7 @@ public partial class CloudflareWindow
     public async Task<bool> TryReuseSessionAsync(CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().WaitAsync(cancellationToken);
-        if (Browser.CoreWebView2 is null)
+        if (_disposed || Browser.CoreWebView2 is null || IsActiveVerification())
         {
             return false;
         }
@@ -139,6 +155,11 @@ public partial class CloudflareWindow
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (_disposed || Browser.CoreWebView2 is null || IsActiveVerification())
+            {
+                return false;
+            }
+
             _navigationPending = true;
             _readyDocumentNavigationId = null;
             Browser.CoreWebView2.Navigate(_siteBaseUrl);
@@ -223,8 +244,10 @@ public partial class CloudflareWindow
             _sessionReadinessMessage = "当前页面仍在进行 Cloudflare 验证，请完成页面中的验证。";
             return false;
         }
-        // DOM 就绪时读取当前文档的响应状态，不能因图片未完成而忽略 403。
-        var status = _navigationPending ? state.Status : _navigationStatusCode;
+        // DOM 就绪时读取当前文档的响应状态，不能因图片未完成而忽略 403；同时允许 304 与同文档导航（status==0 且原文档已 2xx/304）。
+        var status = _navigationPending
+            ? state.Status
+            : (_navigationStatusCode > 0 ? _navigationStatusCode : state.Status);
         if (status >= 400)
         {
             _sessionReadinessMessage = hasCookies
@@ -232,7 +255,8 @@ public partial class CloudflareWindow
                 : $"当前页面返回 HTTP {status}，尚未捕获有效验证 Cookie。";
             return false;
         }
-        if (status is < 200 or >= 300)
+        var isHealthyStatus = (status is >= 200 and < 300) || status == 304;
+        if (!isHealthyStatus)
         {
             _sessionReadinessMessage = hasCookies
                 ? "已捕获验证 Cookie，正在确认当前页面的响应状态。"
@@ -289,17 +313,26 @@ public partial class CloudflareWindow
                 return null;
             }
 
+            // 所有响应（含普通 200 与 cf-mitigated）均须验证来自当前导航的同源文档及受信任响应源。
+            if (navigationId != _navigationId ||
+                !Uri.TryCreate(fetched.MessageSource, UriKind.Absolute, out var source) ||
+                !source.GetLeftPart(UriPartial.Authority).Equals(target.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var effectiveUrl = string.IsNullOrWhiteSpace(fetched.Url) ? targetUrl : fetched.Url;
+            if (!Uri.TryCreate(effectiveUrl, UriKind.Absolute, out var effective) || !_sessionContext.IsTrustedOrigin(effective))
+            {
+                return null;
+            }
+
             if (CloudflareDetection.IsChallengeHeader(fetched.Mitigation))
             {
-                // 只接受发起此请求的同源文档及受信任站点的响应；丢弃旧页面迟到的回传。
-                if (navigationId != _navigationId || !Uri.TryCreate(fetched.MessageSource, UriKind.Absolute, out var source) ||
-                    !source.GetLeftPart(UriPartial.Authority).Equals(target.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase) ||
-                    !Uri.TryCreate(fetched.Url, UriKind.Absolute, out var effective) || !_sessionContext.IsTrustedOrigin(effective))
-                    return null;
-
                 return new BrowserFetchResult
                 {
-                    Status = fetched.Status, Url = effective.AbsoluteUri,
+                    Status = fetched.Status,
+                    Url = effective.AbsoluteUri,
                     Challenge = new("browser-fetch-headers", Stopwatch.GetTimestamp(), fetched.ReceivedAt)
                 };
             }
@@ -307,7 +340,7 @@ public partial class CloudflareWindow
             return new BrowserFetchResult
             {
                 Status = fetched.Status,
-                Url = string.IsNullOrWhiteSpace(fetched.Url) ? targetUrl : fetched.Url,
+                Url = effective.AbsoluteUri,
                 Html = fetched.Html ?? string.Empty,
                 Title = ExtractTitleFromHtml(fetched.Html)
             };
@@ -338,13 +371,20 @@ public partial class CloudflareWindow
         string? csrfToken = null,
         CancellationToken cancellationToken = default)
     {
-        await EnsureInitializedAsync();
-        if (Browser.CoreWebView2 is null || !IsCurrentPageOnSite())
+        await EnsureInitializedAsync().WaitAsync(cancellationToken);
+        if (_disposed || Browser.CoreWebView2 is null || !IsCurrentPageOnSite())
         {
             return null;
         }
 
-        var targetUrl = new Uri(new Uri(_siteBaseUrl), relativeUrl).ToString();
+        var target = new Uri(SessionBaseUri, relativeUrl);
+        if (!_sessionContext.IsTrustedOrigin(target))
+        {
+            return null;
+        }
+
+        var navigationId = _navigationId;
+        var targetUrl = target.AbsoluteUri;
         var urlLiteral = JsonSerializer.Serialize(targetUrl);
         var fieldsLiteral = JsonSerializer.Serialize(formFields.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
         var tokenLiteral = JsonSerializer.Serialize(csrfToken ?? string.Empty);
@@ -354,25 +394,52 @@ public partial class CloudflareWindow
             "(function(){(async function(){try{const p=new URLSearchParams(" + fieldsLiteral + ");" +
             "const r=await fetch(" + urlLiteral + ",{method:'POST',credentials:'include',redirect:'follow'," +
             "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','X-Requested-With':'XMLHttpRequest','X-CSRF-TOKEN':" + tokenLiteral + "}," +
-            "body:p.toString()});const t=await r.text();chrome.webview.postMessage({slot:" + slotLiteral + ",status:r.status,url:r.url,html:t});}" +
+            "body:p.toString()});" +
+            "const mitigation=r.headers.get('" + CloudflareDetection.ChallengeHeaderName + "');" +
+            "if(mitigation?.trim().toLowerCase()==='challenge'){chrome.webview.postMessage({slot:" + slotLiteral + ",status:r.status,url:r.url,mitigation});void r.body?.cancel().catch(()=>{});return;}" +
+            "const t=await r.text();chrome.webview.postMessage({slot:" + slotLiteral + ",status:r.status,url:r.url,html:t});}" +
             "catch(e){chrome.webview.postMessage({slot:" + slotLiteral + ",status:-1,url:'',html:'',error:String(e)});}})();})();";
 
         var completion = new TaskCompletionSource<ScriptFetchPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
         _scriptFetchWaiters[slot] = completion;
         try
         {
-            await Browser.CoreWebView2.ExecuteScriptAsync(script);
+            await Browser.CoreWebView2.ExecuteScriptAsync(script).WaitAsync(cancellationToken);
             var fetched = await completion.Task.WaitAsync(ScriptFetchTimeout, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (fetched.Status <= 0)
             {
                 AppLogger.Info("http", $"页内 POST 失败: {relativeUrl} {fetched.Error}");
                 return null;
             }
 
+            if (navigationId != _navigationId ||
+                !Uri.TryCreate(fetched.MessageSource, UriKind.Absolute, out var source) ||
+                !source.GetLeftPart(UriPartial.Authority).Equals(target.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var effectiveUrl = string.IsNullOrWhiteSpace(fetched.Url) ? targetUrl : fetched.Url;
+            if (!Uri.TryCreate(effectiveUrl, UriKind.Absolute, out var effective) || !_sessionContext.IsTrustedOrigin(effective))
+            {
+                return null;
+            }
+
+            if (CloudflareDetection.IsChallengeHeader(fetched.Mitigation))
+            {
+                return new BrowserFetchResult
+                {
+                    Status = fetched.Status,
+                    Url = effective.AbsoluteUri,
+                    Challenge = new("browser-fetch-headers", Stopwatch.GetTimestamp(), fetched.ReceivedAt)
+                };
+            }
+
             return new BrowserFetchResult
             {
                 Status = fetched.Status,
-                Url = string.IsNullOrWhiteSpace(fetched.Url) ? targetUrl : fetched.Url,
+                Url = effective.AbsoluteUri,
                 Html = fetched.Html ?? string.Empty,
                 Title = ExtractTitleFromHtml(fetched.Html)
             };
@@ -393,10 +460,210 @@ public partial class CloudflareWindow
         }
     }
 
+    /// <summary>
+    /// 通过隔离的 HttpClient 直接提交敏感表单（如账号登录），不将明文凭据注入 WebView2 页面 DOM/JS；
+    /// 提交后将受信任域的 Set-Cookie 同步回 WebView2 CookieManager。
+    /// </summary>
+    public async Task<BrowserFetchResult?> PostFormDirectAsync(
+        string relativeUrl,
+        IReadOnlyDictionary<string, string> formFields,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureInitializedAsync().WaitAsync(cancellationToken);
+        if (_disposed || Browser.CoreWebView2 is not { } core)
+        {
+            return null;
+        }
+
+        var target = new Uri(SessionBaseUri, relativeUrl);
+        if (!_sessionContext.IsTrustedOrigin(target))
+        {
+            return null;
+        }
+
+        var exportedCookies = await _cookieBridge.ExportCookiesAsync(core.CookieManager).WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var cookieContainer = _cookieBridge.CreateCookieContainer(exportedCookies);
+        var browserVersion = BrowserVersion;
+        if (string.IsNullOrWhiteSpace(browserVersion))
+        {
+            try
+            {
+                browserVersion = core.Environment.BrowserVersionString;
+                BrowserVersion = browserVersion;
+            }
+            catch
+            {
+                browserVersion = string.Empty;
+            }
+        }
+
+        using var handler = new HttpClientHandler
+        {
+            CookieContainer = cookieContainer,
+            UseCookies = true,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.All
+        };
+        using var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(20),
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+        };
+
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserIdentity.BuildUserAgent(browserVersion));
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Sec-Ch-Ua", BrowserIdentity.BuildSecChUa(browserVersion));
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Sec-Ch-Ua-Mobile", "?0");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Sec-Ch-Ua-Platform", "\"Windows\"");
+
+        var currentUri = target;
+        var currentMethod = HttpMethod.Post;
+        var origin = SessionBaseUri.GetLeftPart(UriPartial.Authority);
+        const int maxRedirects = 5;
+
+        HttpResponseMessage? response = null;
+        try
+        {
+            for (var hop = 0; hop <= maxRedirects; hop++)
+            {
+                DownloadService.ValidateHttpUrl(currentUri.AbsoluteUri);
+                using var request = new HttpRequestMessage(currentMethod, currentUri);
+                request.Headers.TryAddWithoutValidation("Referer", target.AbsoluteUri);
+                if (currentMethod == HttpMethod.Post)
+                {
+                    request.Headers.TryAddWithoutValidation("Origin", origin);
+                    request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+                    if (!string.IsNullOrWhiteSpace(csrfToken))
+                    {
+                        request.Headers.TryAddWithoutValidation("X-CSRF-TOKEN", csrfToken);
+                    }
+                    request.Content = new FormUrlEncodedContent(formFields);
+                }
+
+                response?.Dispose();
+                response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                if (response.Headers.TryGetValues(CloudflareDetection.ChallengeHeaderName, out var mitigationValues) &&
+                    mitigationValues.Any(CloudflareDetection.IsChallengeHeader))
+                {
+                    return new BrowserFetchResult
+                    {
+                        Status = (int)response.StatusCode,
+                        Url = currentUri.AbsoluteUri,
+                        Challenge = new("direct-post-headers", Stopwatch.GetTimestamp())
+                    };
+                }
+
+                var isRedirect = response.StatusCode is HttpStatusCode.MovedPermanently
+                    or HttpStatusCode.Found
+                    or HttpStatusCode.SeeOther
+                    or HttpStatusCode.TemporaryRedirect
+                    or HttpStatusCode.PermanentRedirect;
+                if (!isRedirect || response.Headers.Location is null || hop == maxRedirects)
+                {
+                    break;
+                }
+
+                var nextUri = response.Headers.Location.IsAbsoluteUri
+                    ? response.Headers.Location
+                    : new Uri(currentUri, response.Headers.Location);
+                if (!_sessionContext.IsTrustedOrigin(nextUri))
+                {
+                    return null;
+                }
+
+                currentMethod = response.StatusCode is HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect
+                    ? currentMethod
+                    : HttpMethod.Get;
+                currentUri = nextUri;
+            }
+
+            if (response is null)
+            {
+                return null;
+            }
+
+            var html = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (_disposed || Browser.CoreWebView2 is not { } liveCore)
+            {
+                return null;
+            }
+
+            // 将登录产生/更新的受信任域 Cookie 同步回 WebView2，保持后续页内请求与登录态一致。
+            var manager = liveCore.CookieManager;
+            foreach (Cookie updatedCookie in cookieContainer.GetAllCookies())
+            {
+                if (string.IsNullOrWhiteSpace(updatedCookie.Name))
+                {
+                    continue;
+                }
+
+                var domain = string.IsNullOrWhiteSpace(updatedCookie.Domain) ? currentUri.Host : updatedCookie.Domain;
+                if (!_sessionContext.IsTrustedCookieDomain(domain))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var path = string.IsNullOrWhiteSpace(updatedCookie.Path) ? "/" : updatedCookie.Path;
+                    var webCookie = manager.CreateCookie(updatedCookie.Name, updatedCookie.Value ?? string.Empty, domain, path);
+                    webCookie.IsHttpOnly = updatedCookie.HttpOnly;
+                    webCookie.IsSecure = updatedCookie.Secure;
+                    if (updatedCookie.Expired)
+                    {
+                        manager.DeleteCookie(webCookie);
+                        continue;
+                    }
+
+                    if (updatedCookie.Expires != DateTime.MinValue)
+                    {
+                        webCookie.Expires = updatedCookie.Expires.ToUniversalTime();
+                    }
+
+                    manager.AddOrUpdateCookie(webCookie);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Info("cloudflare", $"同步登录 Cookie '{updatedCookie.Name}' 跳过: {ex.Message}");
+                }
+            }
+
+            Cookies = await _cookieBridge.ExportCookiesAsync(manager).WaitAsync(cancellationToken);
+            CookieHeader = _cookieBridge.BuildCookieHeader(Cookies);
+
+            return new BrowserFetchResult
+            {
+                Status = (int)response.StatusCode,
+                Url = currentUri.AbsoluteUri,
+                Html = html,
+                Title = ExtractTitleFromHtml(html)
+            };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            AppLogger.Info("http", $"直连表单 POST 失败: {relativeUrl} {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         try
         {
+            // 先校验消息来源属于当前受信任站点，拒绝第三方 iframe / 外部页面伪造 slot 回传。
+            if (!Uri.TryCreate(e.Source, UriKind.Absolute, out var sourceUri) || !_sessionContext.IsTrustedOrigin(sourceUri))
+            {
+                return;
+            }
+
             var receivedAt = Stopwatch.GetTimestamp();
             var payload = JsonSerializer.Deserialize<ScriptFetchPayload>(e.WebMessageAsJson, ScriptJsonOptions);
             if (payload?.Slot is { Length: > 0 } slot && _scriptFetchWaiters.TryRemove(slot, out var completion))
@@ -418,12 +685,12 @@ public partial class CloudflareWindow
     public async Task<bool> TryRecoverPageContextAsync(CancellationToken cancellationToken = default)
     {
         await EnsureInitializedAsync().WaitAsync(cancellationToken);
-        if (Browser.CoreWebView2 is null || IsActiveVerification())
+        if (_disposed || Browser.CoreWebView2 is null || IsActiveVerification())
         {
             return false;
         }
 
-        if (IsCurrentPageOnSite())
+        if (IsCurrentPageOnSite() && _readyDocumentNavigationId == _navigationId)
         {
             return true;
         }
@@ -431,15 +698,29 @@ public partial class CloudflareWindow
         await _fetchLock.WaitAsync(cancellationToken);
         try
         {
-            if (IsActiveVerification()) return false;
-            AppLogger.Info("http", $"WebView2 页面不在站点上，导航回首页恢复页内 fetch 上下文: {Browser.CoreWebView2.Source}");
+            if (_disposed || Browser.CoreWebView2 is null || IsActiveVerification())
+            {
+                return false;
+            }
+
+            if (IsCurrentPageOnSite() && _readyDocumentNavigationId == _navigationId)
+            {
+                return true;
+            }
+
+            AppLogger.Info("http", $"WebView2 页面不在站点上或未就绪，导航回首页恢复页内 fetch 上下文: {Browser.CoreWebView2.Source}");
             _readyDocumentNavigationId = null;
             Browser.CoreWebView2.Navigate(_siteBaseUrl);
             var startedAt = DateTime.UtcNow;
             while (DateTime.UtcNow - startedAt < SessionReuseMaxWait)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (IsCurrentPageOnSite())
+                if (_disposed || Browser.CoreWebView2 is null || IsActiveVerification())
+                {
+                    return false;
+                }
+
+                if (IsCurrentPageOnSite() && _readyDocumentNavigationId == _navigationId)
                 {
                     return true;
                 }
@@ -447,7 +728,7 @@ public partial class CloudflareWindow
                 await Task.Delay(ClearancePollInterval, cancellationToken);
             }
 
-            return IsCurrentPageOnSite();
+            return IsCurrentPageOnSite() && _readyDocumentNavigationId == _navigationId;
         }
         finally
         {

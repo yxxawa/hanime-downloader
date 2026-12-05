@@ -84,7 +84,7 @@ public sealed partial class HanimeApiClient
             // Start the fallback request while the watch-page DOM is parsed. The fallback is only
             // prefetched when the watch HTML has no source marker, avoiding an extra request for the
             // common case where the player already exposes playable URLs.
-            downloadTask = FetchHtmlAsync($"download?v={videoId}", cancellationToken);
+            downloadTask = FetchHtmlAsync($"download?v={videoId}", cancellationToken, forceRefresh);
         }
 
         if (downloadTask is not null)
@@ -97,7 +97,7 @@ public sealed partial class HanimeApiClient
         {
             downloadResponse = downloadTask is not null
                 ? await downloadTask
-                : await FetchHtmlAsync($"download?v={videoId}", cancellationToken);
+                : await FetchHtmlAsync($"download?v={videoId}", cancellationToken, forceRefresh);
             EnsureNotBlocked(downloadResponse);
             parsedDetails = await Task.Run(() => MergeDownloadSources(parsedDetails, downloadResponse.Html), cancellationToken);
         }
@@ -127,13 +127,26 @@ public sealed partial class HanimeApiClient
             return cached.Response;
         }
 
-        var lazy = new Lazy<Task<BrowserFetchResult>>(
-            () => FetchHtmlCoreAsync(relativeUrl, targetUri, CancellationToken.None),
+        if (forceRefresh)
+        {
+            var freshResponse = await FetchHtmlCoreAsync(relativeUrl, targetUri, cancellationToken);
+            if (ShouldCache(freshResponse))
+            {
+                StoreHtmlCacheEntry(cacheKey, new HtmlCacheEntry(freshResponse, DateTimeOffset.UtcNow + GetCacheDuration(relativeUrl)));
+            }
+
+            return freshResponse;
+        }
+
+        Lazy<Task<BrowserFetchResult>>? created = null;
+        created = new Lazy<Task<BrowserFetchResult>>(
+            () => RunInFlightFetchAsync(cacheKey, relativeUrl, targetUri, created!),
             LazyThreadSafetyMode.ExecutionAndPublication);
-        var inFlight = _htmlInFlight.GetOrAdd(cacheKey, lazy);
+        var inFlight = _htmlInFlight.GetOrAdd(cacheKey, created);
+        var task = inFlight.Value;
         try
         {
-            var response = await inFlight.Value.WaitAsync(cancellationToken);
+            var response = await task.WaitAsync(cancellationToken);
             if (ShouldCache(response))
             {
                 StoreHtmlCacheEntry(cacheKey, new HtmlCacheEntry(response, DateTimeOffset.UtcNow + GetCacheDuration(relativeUrl)));
@@ -141,12 +154,27 @@ public sealed partial class HanimeApiClient
 
             return response;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 观察被调用方抛弃的共享任务异常，防止触发 UnobservedTaskException。
+            _ = ObserveAsync(task);
+            throw;
+        }
+    }
+
+    private async Task<BrowserFetchResult> RunInFlightFetchAsync(
+        string cacheKey,
+        string relativeUrl,
+        Uri targetUri,
+        Lazy<Task<BrowserFetchResult>> selfEntry)
+    {
+        try
+        {
+            return await FetchHtmlCoreAsync(relativeUrl, targetUri, CancellationToken.None);
+        }
         finally
         {
-            if (inFlight.Value.IsCompleted && _htmlInFlight.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, inFlight))
-            {
-                _htmlInFlight.TryRemove(cacheKey, out _);
-            }
+            _htmlInFlight.TryRemove(KeyValuePair.Create(cacheKey, selfEntry));
         }
     }
 
@@ -281,10 +309,10 @@ public sealed partial class HanimeApiClient
                 using var response = await _httpClient!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestTimeout.Token);
                 var headersAt = Stopwatch.GetTimestamp();
                 var responseUri = response.RequestMessage?.RequestUri ?? targetUri;
+                var session = new SiteSessionContext(_siteBaseUri.Host);
                 if (response.Headers.TryGetValues(CloudflareDetection.ChallengeHeaderName, out var mitigated) &&
                     mitigated.Any(CloudflareDetection.IsChallengeHeader))
                 {
-                    var session = new SiteSessionContext(_siteBaseUri.Host);
                     if (session.IsTrustedOrigin(targetUri) && session.IsTrustedOrigin(responseUri))
                     {
                         DisableDirectHttp();
@@ -298,6 +326,11 @@ public sealed partial class HanimeApiClient
                     }
                 }
                 var html = await response.Content.ReadAsStringAsync(requestTimeout.Token);
+                if (!session.IsTrustedOrigin(responseUri))
+                {
+                    AppLogger.Info("http", $"直连 HTTP 发生跨源重定向，已拒绝并回退浏览器: {targetUri} -> {responseUri}");
+                    return null;
+                }
                 var result = new BrowserFetchResult
                 {
                     Status = (int)response.StatusCode,

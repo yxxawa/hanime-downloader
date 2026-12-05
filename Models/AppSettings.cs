@@ -34,6 +34,8 @@ public sealed class AppSettings
     public double? WindowWidth { get; set; }
     public double? WindowHeight { get; set; }
     public WindowState WindowState { get; set; } = WindowState.Normal;
+    /// <summary>点击更新弹窗左下角「不再提示」时记录的当前版本号；本版本启动时跳过主动更新检测，仍可在设置中手动检测。</summary>
+    public string? IgnoredStartupUpdateVersion { get; set; }
 
 }
 

@@ -30,6 +30,12 @@ public static class CloudflareDetection
     /// <summary>返回命中的标记名（用于诊断日志）；未命中返回 null。</summary>
     public static string? FindChallengeMarker(string? html, string? title = null)
     {
+        if (!string.IsNullOrWhiteSpace(title) &&
+            title.StartsWith("Just a moment", StringComparison.OrdinalIgnoreCase))
+        {
+            return "title=Just a moment";
+        }
+
         if (string.IsNullOrWhiteSpace(html))
         {
             return null;
@@ -38,12 +44,6 @@ public static class CloudflareDetection
         if (html.Contains("window._cf_chl_opt", StringComparison.OrdinalIgnoreCase))
         {
             return "window._cf_chl_opt";
-        }
-
-        if (!string.IsNullOrWhiteSpace(title) &&
-            title.StartsWith("Just a moment", StringComparison.OrdinalIgnoreCase))
-        {
-            return "title=Just a moment";
         }
 
         if (html.Contains("Performing security verification", StringComparison.OrdinalIgnoreCase))
@@ -74,7 +74,19 @@ public static class CloudflareDetection
             return string.Empty;
         }
 
-        var index = html.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        var searchToken = marker switch
+        {
+            "title=Just a moment" => "Just a moment",
+            "challenge-form + Just a moment" => "challenge-form",
+            _ => marker
+        };
+
+        var index = html.IndexOf(searchToken, StringComparison.OrdinalIgnoreCase);
+        if (index < 0 && marker == "challenge-form + Just a moment")
+        {
+            index = html.IndexOf("Just a moment", StringComparison.OrdinalIgnoreCase);
+        }
+
         if (index < 0)
         {
             return string.Empty;

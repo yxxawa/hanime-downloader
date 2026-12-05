@@ -3,76 +3,92 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="Cloudflare 验证"
-        Height="480"
-        Width="520"
-        MinHeight="380"
-        MinWidth="420"
+        Height="520"
+        Width="560"
+        MinHeight="400"
+        MinWidth="440"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource ThemeDialogBackgroundBrush}">
-    <Window.Resources>
-        <Style TargetType="Button">
-            <Setter Property="Padding" Value="8,0"/>
-            <Setter Property="Height" Value="28"/>
-            <Setter Property="FontSize" Value="12"/>
-            <Setter Property="Background" Value="{DynamicResource ThemeSurfaceBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource ThemeInputBorderBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="2">
-                            <ContentPresenter HorizontalAlignment="Center"
-                                              VerticalAlignment="Center"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Background" Value="{DynamicResource ThemeAccentBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
-            <Setter Property="Foreground" Value="White"/>
-        </Style>
-    </Window.Resources>
-    <Grid Margin="12">
+    <Grid x:Name="RootLayout">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Border Padding="8"
-                Background="{DynamicResource ThemeSurfaceBrush}"
+        <!-- Dedicated Slim 32px Custom Title Bar -->
+        <Border Grid.Row="0"
+                Height="32"
+                Background="{DynamicResource ThemeSidebarBackgroundBrush}"
+                BorderBrush="{DynamicResource ThemeBorderSubtleBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="12,0,6,0">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="MinimizeButton" Style="{StaticResource WindowCaptionButtonStyle}" ToolTip="最小化">
+                        <Path Data="M 0 5 L 9.5 5" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    </Button>
+                    <Button x:Name="MaximizeButton" Margin="2,0,0,0" Style="{StaticResource WindowCaptionButtonStyle}" ToolTip="最大化">
+                        <Path x:Name="MaximizeGlyph" Data="M 1 1 L 8.5 1 L 8.5 8.5 L 1 8.5 Z" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.15" StrokeLineJoin="Round"/>
+                    </Button>
+                    <Button x:Name="CloseButton" Margin="2,0,0,0" Style="{StaticResource WindowCaptionCloseButtonStyle}" ToolTip="关闭">
+                        <Path Data="M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5" Width="9.5" Height="9.5"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.25" StrokeStartLineCap="Round"/>
+                    </Button>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="{StaticResource AppIconImage}" Width="14" Height="14" Margin="0,0,7,0"/>
+                    <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}"
+                               FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource ThemeTextSecondaryBrush}"
+                               VerticalAlignment="Center"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Dedicated Verification Action Bar -->
+        <Border Grid.Row="1"
+                Height="42"
+                Padding="14,0,12,0"
+                Background="{DynamicResource ThemeToolbarBackgroundBrush}"
                 BorderBrush="{DynamicResource ThemeBorderBrush}"
-                BorderThickness="1"
-                CornerRadius="2">
-            <DockPanel LastChildFill="False">
+                BorderThickness="0,0,0,1">
+            <DockPanel LastChildFill="True">
                 <Button x:Name="FinishButton"
                         DockPanel.Dock="Right"
-                        Width="124"
-                        Margin="12,0,0,0"
+                        MinWidth="84"
+                        Height="28"
+                        MinHeight="28"
+                        Margin="10,0,0,0"
                         IsEnabled="False"
                         Click="FinishButton_OnClick"
                         Content="验证完成"
                         Style="{StaticResource PrimaryButtonStyle}"/>
-                <TextBlock x:Name="StatusText"
-                           VerticalAlignment="Center"
-                           Foreground="{DynamicResource ThemeTextBrush}"
-                           FontSize="11"
-                           TextWrapping="Wrap"
-                           Text="请在内置浏览器中完成 Cloudflare 验证。"/>
+
+                <DockPanel VerticalAlignment="Center" LastChildFill="True">
+                    <Ellipse DockPanel.Dock="Left"
+                             Width="7"
+                             Height="7"
+                             Margin="0,0,9,0"
+                             VerticalAlignment="Center"
+                             Fill="{DynamicResource ThemeAccentBrush}"/>
+                    <TextBlock x:Name="StatusText"
+                               VerticalAlignment="Center"
+                               Foreground="{DynamicResource ThemeTextBrush}"
+                               FontSize="12.5"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                               Text="请在内置浏览器中完成 Cloudflare 验证。"/>
+                </DockPanel>
             </DockPanel>
         </Border>
 
-        <Border Grid.Row="1"
-                Margin="0,8,0,0"
-                Background="{DynamicResource ThemeSurfaceBrush}"
-                BorderBrush="{DynamicResource ThemeBorderBrush}"
-                BorderThickness="1"
-                CornerRadius="2">
-            <wv2:WebView2 x:Name="Browser" Margin="0" />
-        </Border>
+        <wv2:WebView2 x:Name="Browser" Grid.Row="2" Margin="0"/>
     </Grid>
 </Window>

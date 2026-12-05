@@ -61,21 +61,26 @@ public static class DownloadPathGuard
             .Trim()
             .TrimEnd('.', ' ');
 
+        const int maxFileNameLength = 180;
+        if (cleaned.Length > maxFileNameLength)
+        {
+            cleaned = cleaned[..maxFileNameLength].TrimEnd('.', ' ');
+        }
+
         if (string.IsNullOrWhiteSpace(cleaned) || cleaned is "." or "..")
         {
             cleaned = fallback;
         }
 
-        var baseName = Path.GetFileNameWithoutExtension(cleaned);
+        var firstDot = cleaned.IndexOf('.');
+        var baseName = firstDot >= 0 ? cleaned[..firstDot] : cleaned;
         if (IsReservedWindowsName(baseName))
         {
             cleaned = "_" + cleaned;
-        }
-
-        const int maxFileNameLength = 180;
-        if (cleaned.Length > maxFileNameLength)
-        {
-            cleaned = cleaned[..maxFileNameLength].TrimEnd('.', ' ');
+            if (cleaned.Length > maxFileNameLength)
+            {
+                cleaned = cleaned[..maxFileNameLength].TrimEnd('.', ' ');
+            }
         }
 
         return string.IsNullOrWhiteSpace(cleaned) ? fallback : cleaned;

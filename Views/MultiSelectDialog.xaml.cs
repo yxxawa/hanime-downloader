@@ -1,3 +1,4 @@
+using Hanime1Downloader.CSharp.Services;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,16 +10,18 @@ public partial class MultiSelectDialog : Window
 {
     private readonly IReadOnlyList<OptionGroup> _groups;
     private readonly HashSet<string> _selectedKeys;
-    private readonly Dictionary<string, CheckBox> _checkBoxesByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<CheckBox>> _checkBoxesByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TextBlock> _groupCountTexts = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _visibleKeys = [];
     private readonly DispatcherTimer _searchDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private bool _suppressCheckEvents;
 
     public List<string> SelectedKeys => _selectedKeys.ToList();
 
     public MultiSelectDialog(string title, string prompt, IReadOnlyList<OptionGroup> groups, IEnumerable<string> selectedKeys)
     {
         InitializeComponent();
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 32, maximizeButton: MaximizeButton, closeButton: CloseButton, maximizeGlyph: MaximizeGlyph);
         Title = title;
         PromptText.Text = prompt;
         _groups = groups;
@@ -28,6 +31,7 @@ public partial class MultiSelectDialog : Window
             _searchDebounceTimer.Stop();
             RenderGroups();
         };
+        Closed += (_, _) => _searchDebounceTimer.Stop();
         Loaded += (_, _) =>
         {
             RenderGroups();
@@ -45,7 +49,15 @@ public partial class MultiSelectDialog : Window
 
     private void SearchBox_OnKeyDown(object sender, KeyEventArgs e)
     {
-        // 搜索框内按 Enter 不再提交对话框（之前会误确认整个标签选择）。
+        // 搜索框内按 Enter 立即刷新筛选，不再误提交整个标签选择弹窗。
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            _searchDebounceTimer.Stop();
+            RenderGroups();
+            return;
+        }
+
         if (e.Key == Key.Down && GroupHost.Children.Count > 0)
         {
             if (TryFocusFirstVisibleCheckBox())
@@ -164,6 +176,7 @@ public partial class MultiSelectDialog : Window
         _checkBoxesByKey.Clear();
         _groupCountTexts.Clear();
         _visibleKeys = [];
+        var visibleKeySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var keyword = SearchBox.Text.Trim();
         foreach (var group in _groups)
         {
@@ -175,17 +188,23 @@ public partial class MultiSelectDialog : Window
                 continue;
             }
 
-            _visibleKeys.AddRange(visibleOptions.Select(option => option.SearchKey));
+            foreach (var option in visibleOptions)
+            {
+                if (visibleKeySet.Add(option.SearchKey))
+                {
+                    _visibleKeys.Add(option.SearchKey);
+                }
+            }
             var groupKey = group.Title;
 
             var container = new Border
             {
-                Margin = new Thickness(0, 0, 0, 6),
-                Padding = new Thickness(7, 6, 7, 5),
+                Margin = new Thickness(0, 0, 0, 10),
+                Padding = new Thickness(14, 12, 14, 10),
                 Background = R("ThemeSurfaceBrush"),
                 BorderBrush = R("ThemeBorderBrush"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(2),
+                CornerRadius = new CornerRadius(10),
                 Tag = groupKey
             };
 
@@ -204,9 +223,10 @@ public partial class MultiSelectDialog : Window
             var selectGroupButton = new Button
             {
                 Content = "全选本组",
-                Height = 22,
-                MinWidth = 62,
-                Padding = new Thickness(7, 0, 7, 0),
+                Height = 26,
+                MinHeight = 26,
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 11.5,
                 Margin = new Thickness(0, 0, 6, 0),
                 Tag = groupKeys
             };
@@ -216,9 +236,10 @@ public partial class MultiSelectDialog : Window
             var clearGroupButton = new Button
             {
                 Content = "清空本组",
-                Height = 22,
-                MinWidth = 62,
-                Padding = new Thickness(7, 0, 7, 0),
+                Height = 26,
+                MinHeight = 26,
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 11.5,
                 Tag = groupKeys
             };
             clearGroupButton.Click += ClearGroupButton_OnClick;
@@ -229,33 +250,35 @@ public partial class MultiSelectDialog : Window
             headerPanel.Children.Add(new TextBlock
             {
                 Text = group.Title,
+                VerticalAlignment = VerticalAlignment.Center,
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 11,
-                Foreground = R("ThemeTextBrush")
+                FontSize = 13.5,
+                Foreground = R("ThemeTextPrimaryBrush")
             });
 
             var countText = new TextBlock
             {
-                Foreground = R("ThemeTextMutedBrush"),
-                FontSize = 10
+                Foreground = R("ThemeChipForegroundBrush"),
+                FontSize = 11
             };
             _groupCountTexts[groupKey] = countText;
 
             headerPanel.Children.Add(new Border
             {
-                Padding = new Thickness(5, 1, 5, 1),
-                Margin = new Thickness(5, 0, 0, 0),
-                Background = R("ThemeSurfaceAltBrush"),
-                BorderBrush = R("ThemeBorderBrush"),
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = R("ThemeChipBackgroundBrush"),
+                BorderBrush = R("ThemeChipBorderBrush"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(2),
+                CornerRadius = new CornerRadius(99),
                 Child = countText
             });
             stackPanel.Children.Add(headerPanel);
 
             var wrapPanel = new WrapPanel
             {
-                Margin = new Thickness(0, 5, 0, 0)
+                Margin = new Thickness(0, 11, 0, 0)
             };
 
             foreach (var option in visibleOptions)
@@ -263,9 +286,9 @@ public partial class MultiSelectDialog : Window
                 var checkBox = new CheckBox
                 {
                     Content = option.Label,
-                    Margin = new Thickness(0, 0, 8, 3),
-                    MinHeight = 18,
-                    FontSize = 11,
+                    Margin = new Thickness(0, 0, 14, 8),
+                    MinHeight = 22,
+                    FontSize = 12.5,
                     IsChecked = _selectedKeys.Contains(option.SearchKey),
                     Tag = option.SearchKey,
                     VerticalAlignment = VerticalAlignment.Center
@@ -273,7 +296,12 @@ public partial class MultiSelectDialog : Window
                 checkBox.Checked += OptionCheckBox_OnChanged;
                 checkBox.Unchecked += OptionCheckBox_OnChanged;
                 checkBox.KeyDown += CheckBox_OnKeyDown;
-                _checkBoxesByKey[option.SearchKey] = checkBox;
+                if (!_checkBoxesByKey.TryGetValue(option.SearchKey, out var boxList))
+                {
+                    boxList = [];
+                    _checkBoxesByKey[option.SearchKey] = boxList;
+                }
+                boxList.Add(checkBox);
                 wrapPanel.Children.Add(checkBox);
             }
 
@@ -286,16 +314,16 @@ public partial class MultiSelectDialog : Window
         {
             GroupHost.Children.Add(new Border
             {
-                Padding = new Thickness(10),
+                Padding = new Thickness(18, 16, 18, 16),
                 Background = R("ThemeSurfaceBrush"),
                 BorderBrush = R("ThemeBorderBrush"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(2),
+                CornerRadius = new CornerRadius(10),
                 Child = new TextBlock
                 {
                     Text = "没有匹配的选项，请尝试其他关键词。",
                     Foreground = R("ThemeTextMutedBrush"),
-                    FontSize = 11,
+                    FontSize = 12.5,
                     TextWrapping = TextWrapping.Wrap
                 }
             });
@@ -307,13 +335,24 @@ public partial class MultiSelectDialog : Window
 
     private void UpdateVisibleSelections()
     {
-        foreach (var (key, checkBox) in _checkBoxesByKey)
+        _suppressCheckEvents = true;
+        try
         {
-            var isSelected = _selectedKeys.Contains(key);
-            if (checkBox.IsChecked != isSelected)
+            foreach (var (key, checkBoxes) in _checkBoxesByKey)
             {
-                checkBox.IsChecked = isSelected;
+                var isSelected = _selectedKeys.Contains(key);
+                foreach (var checkBox in checkBoxes)
+                {
+                    if (checkBox.IsChecked != isSelected)
+                    {
+                        checkBox.IsChecked = isSelected;
+                    }
+                }
             }
+        }
+        finally
+        {
+            _suppressCheckEvents = false;
         }
 
         UpdateSelectionSummary();
@@ -338,33 +377,58 @@ public partial class MultiSelectDialog : Window
                 continue;
             }
 
-            var visibleCount = group.Options.Count(option => _checkBoxesByKey.ContainsKey(option.SearchKey));
-            if (visibleCount == 0)
+            var visibleKeysInGroup = group.Options
+                .Where(option => _checkBoxesByKey.ContainsKey(option.SearchKey))
+                .Select(option => option.SearchKey)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (visibleKeysInGroup.Count == 0)
             {
                 continue;
             }
 
-            var selectedInGroup = group.Options.Count(option => _checkBoxesByKey.ContainsKey(option.SearchKey) && _selectedKeys.Contains(option.SearchKey));
-            textBlock.Text = selectedInGroup > 0 ? $"已选 {selectedInGroup} / {visibleCount}" : $"{visibleCount} 项";
+            var selectedInGroup = visibleKeysInGroup.Count(_selectedKeys.Contains);
+            textBlock.Text = selectedInGroup > 0 ? $"已选 {selectedInGroup} / {visibleKeysInGroup.Count}" : $"{visibleKeysInGroup.Count} 项";
         }
     }
 
     private void OptionCheckBox_OnChanged(object sender, RoutedEventArgs e)
     {
-        if (sender is not CheckBox checkBox || checkBox.Tag is not string searchKey)
+        if (_suppressCheckEvents || sender is not CheckBox checkBox || checkBox.Tag is not string searchKey)
         {
             return;
         }
 
-        if (checkBox.IsChecked == true)
+        var isSelected = checkBox.IsChecked == true;
+        if (isSelected)
         {
             _selectedKeys.Add(searchKey);
-            UpdateSelectionSummary();
-            UpdateGroupCounts();
-            return;
+        }
+        else
+        {
+            _selectedKeys.Remove(searchKey);
         }
 
-        _selectedKeys.Remove(searchKey);
+        // 同步跨分组出现的同名标签（如 校園 / 教室 等）。
+        if (_checkBoxesByKey.TryGetValue(searchKey, out var siblingBoxes) && siblingBoxes.Count > 1)
+        {
+            _suppressCheckEvents = true;
+            try
+            {
+                foreach (var sibling in siblingBoxes)
+                {
+                    if (!ReferenceEquals(sibling, checkBox) && sibling.IsChecked != isSelected)
+                    {
+                        sibling.IsChecked = isSelected;
+                    }
+                }
+            }
+            finally
+            {
+                _suppressCheckEvents = false;
+            }
+        }
+
         UpdateSelectionSummary();
         UpdateGroupCounts();
     }

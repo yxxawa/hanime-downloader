@@ -29,8 +29,13 @@ public static class AppPaths
     public static string CookieCacheFile(string? siteHost)
     {
         var host = string.IsNullOrWhiteSpace(siteHost) ? "default" : siteHost.Trim().ToLowerInvariant();
-        host = host.Replace('/', '_').Replace('\\', '_').Replace(':', '_');
-        return Path.Combine(DataDirectory, $"cookies.{host}.json");
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sanitized = new string(host.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
+        if (string.IsNullOrWhiteSpace(sanitized) || sanitized is "." or "..")
+        {
+            sanitized = "default";
+        }
+        return Path.Combine(DataDirectory, $"cookies.{sanitized}.json");
     }
 
     private static string ResolveDataDirectory()
@@ -72,7 +77,9 @@ public static class AppPaths
                 return; // 没有旧数据，或新目录已有数据：不覆盖
             }
 
-            foreach (var name in new[] { "settings.json", "favorites.json", "download_history.json", "download_queue.json" })
+            // 先迁移附属数据与 Cookie，最后迁移 settings.json 作为迁移完成的提交标记，
+            // 防止中途某次复制失败后下次启动跳过其余文件。
+            foreach (var name in new[] { "favorites.json", "download_history.json", "download_queue.json" })
             {
                 var source = Path.Combine(legacyDirectory, name);
                 if (File.Exists(source))
@@ -85,6 +92,8 @@ public static class AppPaths
             {
                 File.Copy(cookieFile, Path.Combine(targetDirectory, Path.GetFileName(cookieFile)), overwrite: true);
             }
+
+            File.Copy(legacySettings, targetSettings, overwrite: true);
 
         }
         catch

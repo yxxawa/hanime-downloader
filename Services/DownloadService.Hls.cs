@@ -22,9 +22,23 @@ public sealed partial class DownloadService
         int targetQuality = 0)
     {
         var playlist = preloadedPlaylist ?? await LoadPlaylistAsync(playlistUri, cancellationToken);
+        var visitedPlaylists = new HashSet<Uri> { playlistUri };
+        const int maxPlaylistDepth = 5;
+        var playlistDepth = 0;
         while (playlist.Variants.Count > 0)
         {
+            playlistDepth++;
+            if (playlistDepth > maxPlaylistDepth)
+            {
+                throw new InvalidDataException("HLS 播放列表嵌套层数过多，已终止解析。");
+            }
+
             var selected = M3u8PlaylistParser.SelectBestVariant(playlist.Variants, targetQuality);
+            if (!visitedPlaylists.Add(selected.Uri))
+            {
+                throw new InvalidDataException($"HLS 播放列表存在循环引用: {selected.Uri}");
+            }
+
             AppLogger.Info("hls", $"选择 HLS 变体: {selected.Uri}");
             playlistUri = selected.Uri;
             playlist = await LoadPlaylistAsync(playlistUri, cancellationToken);
@@ -251,6 +265,7 @@ public sealed partial class DownloadService
         {
             using var request = CreateRequest(HttpMethod.Get, uri, null, null);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            ValidateHttpUrl(GetEffectiveRequestUri(response, uri).AbsoluteUri);
             response.EnsureSuccessStatusCode();
             EnsureMediaResponse(response);
             await using var input = await response.Content.ReadAsStreamAsync(token);
@@ -291,6 +306,7 @@ public sealed partial class DownloadService
                 byteRange is null ? null : byteRange.Offset ?? 0,
                 byteRange is null ? null : (byteRange.Offset ?? 0) + byteRange.Length - 1);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            ValidateHttpUrl(GetEffectiveRequestUri(response, validatedSegmentUri).AbsoluteUri);
             response.EnsureSuccessStatusCode();
             EnsureMediaResponse(response);
 
@@ -349,11 +365,10 @@ public sealed partial class DownloadService
         if (!_keyCache.TryGetValue(key.Uri, out var keyBytes))
         {
             keyBytes = await DownloadKeyBytesAsync(key.Uri, cancellationToken);
-            if (keyBytes.Length < 16)
+            if (keyBytes.Length != 16)
             {
-                throw new InvalidDataException("HLS AES-128 Key 长度不足 16 字节。");
+                throw new InvalidDataException($"HLS AES-128 Key 长度无效（{keyBytes.Length} 字节，预期 16 字节）。");
             }
-            keyBytes = keyBytes[..16];
             _keyCache[key.Uri] = keyBytes;
         }
 
@@ -372,7 +387,7 @@ public sealed partial class DownloadService
         var validatedKeyUri = ValidateHttpUrl(keyUri.AbsoluteUri);
         var (bytes, _) = await ReadResponseWithRetryAsync(
             () => CreateRequest(HttpMethod.Get, validatedKeyUri, null, null),
-            _ => { },
+            EnsureMediaResponse,
             cancellationToken);
         return bytes;
     }

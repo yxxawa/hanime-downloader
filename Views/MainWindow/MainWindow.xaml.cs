@@ -105,6 +105,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public MainWindow()
     {
         InitializeComponent();
+        CustomWindowChrome.Attach(this, RootLayout, captionHeight: 32, MinimizeButton, MaximizeButton, CloseButton, MaximizeGlyph);
         DataContext = this;
         var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "5.0.0";
         Title = $"Hanime1视频工具 v{version}";
@@ -137,8 +138,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         ResultsList.ItemsSource = _searchResults;
         DownloadQueueList.ItemsSource = _downloadQueue;
         PreviewCoverButton.IsEnabled = false;
-        QueueSourceButton.IsEnabled = false;
-        DownloadButton.IsEnabled = false;
         ApplyVideoDetailsVisibility();
         ApplyFavoritesModeUi();
         UpdatePageNavigationUi();
@@ -200,7 +199,18 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _settings.WindowWidth = Width;
             _settings.WindowHeight = Height;
         }
-        _settings.WindowState = WindowState;
+        else if (!RestoreBounds.IsEmpty &&
+                 double.IsFinite(RestoreBounds.Left) && double.IsFinite(RestoreBounds.Top) &&
+                 double.IsFinite(RestoreBounds.Width) && double.IsFinite(RestoreBounds.Height) &&
+                 RestoreBounds.Width > 0 && RestoreBounds.Height > 0)
+        {
+            _settings.WindowLeft = RestoreBounds.Left;
+            _settings.WindowTop = RestoreBounds.Top;
+            _settings.WindowWidth = RestoreBounds.Width;
+            _settings.WindowHeight = RestoreBounds.Height;
+        }
+
+        _settings.WindowState = WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
     }
 
     private void OnClosing(object? sender, CancelEventArgs e)
@@ -225,7 +235,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
 
         _isWindowClosing = true;
+        CancelStartupUpdateCheck();
         CancelSessionOperations();
+        _cloudflareWindow?.ForceClose();
+        _cloudflareWindow = null;
         foreach (var window in Application.Current.Windows.Cast<Window>().ToArray())
         {
             if (window != this && window.IsLoaded)
@@ -241,6 +254,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             LogError("settings", "退出时保存设置失败", ex);
         }
+        _titleCopiedHintCts?.Cancel();
         _titleCopiedHintCts?.Dispose();
         _titleCopiedHintCts = null;
 
@@ -315,46 +329,89 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void CleanupOrphanTemporaryFiles(string directory, HashSet<string> referenced)
     {
         var cutoff = DateTime.Now.AddDays(-7);
-        foreach (var tmp in Directory.EnumerateFiles(directory, "*.tmp", SearchOption.TopDirectoryOnly))
-        {
-            if (referenced.Contains(tmp))
-            {
-                continue;
-            }
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(directory);
 
+        while (pendingDirs.Count > 0)
+        {
+            var currentDir = pendingDirs.Pop();
+            IEnumerable<string> files;
+            IEnumerable<string> subDirs;
             try
             {
-                if (File.GetLastWriteTime(tmp) < cutoff)
-                {
-                    File.Delete(tmp);
-                    LogInfo("download", $"已清理孤儿临时文件: {tmp}");
-                }
+                files = Directory.EnumerateFiles(currentDir, "*.tmp", SearchOption.TopDirectoryOnly).ToList();
+                subDirs = Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly).ToList();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                LogInfo("download", $"孤儿临时文件清理跳过: {tmp}; {ex.Message}");
-            }
-        }
-
-        foreach (var hlsDir in Directory.EnumerateDirectories(directory, "*.hls", SearchOption.TopDirectoryOnly))
-        {
-            var basePath = hlsDir[..^4];
-            if (referenced.Contains(basePath + ".tmp"))
-            {
+                LogInfo("download", $"孤儿临时目录扫描跳过: {currentDir}; {ex.Message}");
                 continue;
             }
 
-            try
+            foreach (var tmp in files)
             {
-                if (Directory.GetLastWriteTime(hlsDir) < cutoff)
+                if (referenced.Contains(tmp))
                 {
-                    Directory.Delete(hlsDir, recursive: true);
-                    LogInfo("download", $"已清理孤儿 HLS 目录: {hlsDir}");
+                    continue;
+                }
+
+                try
+                {
+                    if ((File.GetAttributes(tmp) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (File.GetLastWriteTime(tmp) < cutoff)
+                    {
+                        File.Delete(tmp);
+                        var metaPath = DownloadService.GetResumeMetadataPath(tmp);
+                        if (File.Exists(metaPath))
+                        {
+                            try { File.Delete(metaPath); } catch { }
+                        }
+                        LogInfo("download", $"已清理孤儿临时文件: {tmp}");
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LogInfo("download", $"孤儿临时文件清理跳过: {tmp}; {ex.Message}");
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+            foreach (var subDir in subDirs)
             {
-                LogInfo("download", $"孤儿 HLS 目录清理跳过: {hlsDir}; {ex.Message}");
+                try
+                {
+                    if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (subDir.EndsWith(".hls", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var basePath = subDir[..^4];
+                        if (referenced.Contains(basePath + ".tmp"))
+                        {
+                            continue;
+                        }
+
+                        if (Directory.GetLastWriteTime(subDir) < cutoff)
+                        {
+                            Directory.Delete(subDir, recursive: true);
+                            LogInfo("download", $"已清理孤儿 HLS 目录: {subDir}");
+                        }
+                    }
+                    else
+                    {
+                        // 递归扫描多级命名规则（如 {author}\...）下的子目录，但不深入 *.hls 内部。
+                        pendingDirs.Push(subDir);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LogInfo("download", $"孤儿 HLS 目录清理跳过: {subDir}; {ex.Message}");
+                }
             }
         }
     }
@@ -369,11 +426,31 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             var dialog = new SettingsDialog(_settings, BindAccountAsync) { Owner = this };
             if (dialog.ShowDialog() != true)
             {
+                // 绑定账号时 WebView2 会话与磁盘 Cookie 已切换至新账号；即使取消其余设置，也需同步账号身份避免设置与会话割裂。
+                if (dialog.AccountBindingChanged && dialog.BoundAccountIdentity is { } boundIdentity)
+                {
+                    _settings.AccountEmail = boundIdentity.Email;
+                    _settings.AccountUserId = boundIdentity.UserId;
+                    _settings.AccountUserName = boundIdentity.UserName;
+                    SaveSettings();
+                    if (IsAccountFavoritesMode)
+                    {
+                        await SyncAccountFavoritesAsync();
+                    }
+                    else
+                    {
+                        var label = string.IsNullOrWhiteSpace(boundIdentity.UserName) ? boundIdentity.Email : boundIdentity.UserName;
+                        StatusText.Text = $"账号已更新为 {label}（其余设置未保存）。";
+                    }
+                }
                 return;
             }
 
-            var oldSiteHost = _settings.SiteHost;
-            if (oldSiteHost != dialog.Settings.SiteHost) CancelSessionOperations();
+            var oldSiteHost = SiteSessionContext.NormalizeHost(_settings.SiteHost);
+            var newSiteHost = SiteSessionContext.NormalizeHost(dialog.Settings.SiteHost);
+            var siteChanged = !string.Equals(oldSiteHost, newSiteHost, StringComparison.OrdinalIgnoreCase);
+            var oldMaxRetries = _settings.MaxRetries;
+            if (siteChanged) CancelSessionOperations();
             var oldPersistQueue = _settings.PersistDownloadQueue;
             var oldLargeSearchResultCovers = _settings.LargeSearchResultCovers;
             var oldFavoritesMode = _settings.FavoritesMode;
@@ -390,7 +467,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _settings.AccountUserName = dialog.Settings.AccountUserName;
             _settings.ThemeMode = AppThemeService.Normalize(dialog.Settings.ThemeMode);
             _settings.DefaultQuality = dialog.Settings.DefaultQuality;
-            _settings.SiteHost = dialog.Settings.SiteHost;
+            _settings.SiteHost = newSiteHost;
             _settings.CustomSiteHosts = dialog.Settings.CustomSiteHosts.ToList();
             _settings.PersistDownloadQueue = dialog.Settings.PersistDownloadQueue;
             _settings.MaxConcurrentDownloads = Math.Clamp(dialog.Settings.MaxConcurrentDownloads, 1, 3);
@@ -399,6 +476,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             AppThemeService.Apply(Application.Current, _settings.ThemeMode);
             SaveSettings();
             _videoDetailsCache.Clear();
+            _videoDetailsCacheOrder.Clear();
             _videoDetailsInFlight.Clear();
             RefreshFavoritesView();
             ApplyVideoDetailsVisibility();
@@ -408,13 +486,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             var favoritesModeChanged = !string.Equals(oldFavoritesMode, _settings.FavoritesMode, StringComparison.OrdinalIgnoreCase);
             if (favoritesModeChanged)
             {
+                CancelPendingAccountSync();
                 ReloadFavoritesForCurrentMode();
                 ApplyFavoritesModeUi();
             }
 
-            if (oldSiteHost != _settings.SiteHost)
+            if (siteChanged)
             {
-                _cloudflareWindow?.Close();
+                _cloudflareWindow?.ForceClose();
                 _cloudflareWindow = null;
                 _apiClient = null;
                 _downloadService = null;
@@ -426,6 +505,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 _appState.CookieHeader = new CookieSessionBridge(_settings.SiteHost).BuildCookieHeader(cachedCookies);
                 _appState.BrowserVersion = string.Empty;
                 InitSessionWithoutCf(cachedCookies, _appState.BrowserVersion);
+                RebuildHistoryVideoIds();
+                RefreshDownloadedFlags();
 
                 if (cachedCookies.Count > 0)
                 {
@@ -445,6 +526,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 }
 
                 LogInfo("cloudflare", $"站点切换为 {_settings.SiteHost}，读取对应 Cookie 缓存 {cachedCookies.Count} 个");
+            }
+            else if (oldMaxRetries != _settings.MaxRetries && _httpClient is not null)
+            {
+                // 仅修改重试次数时立即重建 DownloadService，无需重启或切站即生效。
+                var sessionHost = _cloudflareWindow?.SessionBaseUri.Host ?? _settings.SiteHost;
+                _downloadService = new DownloadService(_httpClient, sessionHost, CreateDownloadRetryPolicy());
+                StatusText.Text = "设置已保存。";
             }
             else if (oldPersistQueue != _settings.PersistDownloadQueue)
             {
@@ -515,7 +603,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 ? loaded.DefaultQuality
                 : _settings.DefaultQuality;
             _settings.ThemeMode = AppThemeService.Normalize(loaded.ThemeMode);
-            _settings.SiteHost = string.IsNullOrWhiteSpace(loaded.SiteHost) ? _settings.SiteHost : loaded.SiteHost;
+            _settings.SiteHost = SiteSessionContext.NormalizeHost(loaded.SiteHost, _settings.SiteHost);
             _settings.CustomSiteHosts = loaded.CustomSiteHosts?.Where(host => !string.IsNullOrWhiteSpace(host)).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? [];
             _settings.PersistDownloadQueue = loaded.PersistDownloadQueue;
             _settings.MaxConcurrentDownloads = Math.Clamp(loaded.MaxConcurrentDownloads, 1, 3);
@@ -525,6 +613,20 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 _settings.FileNamingRule = "{title}_{videoId}";
                 AddStartupWarning($"文件命名规则无效（{namingError}），已重置为 {{title}}_{{videoId}}");
             }
+            _settings.SearchHistory = loaded.SearchHistory?
+                .Where(item => !string.IsNullOrWhiteSpace(item))
+                .Select(item => item.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(20)
+                .ToList() ?? [];
+            _settings.WindowLeft = loaded.WindowLeft is double wl && double.IsFinite(wl) ? wl : null;
+            _settings.WindowTop = loaded.WindowTop is double wt && double.IsFinite(wt) ? wt : null;
+            _settings.WindowWidth = loaded.WindowWidth is double ww && double.IsFinite(ww) && ww >= 800 ? ww : null;
+            _settings.WindowHeight = loaded.WindowHeight is double wh && double.IsFinite(wh) && wh >= 600 ? wh : null;
+            _settings.WindowState = loaded.WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+            _settings.IgnoredStartupUpdateVersion = string.IsNullOrWhiteSpace(loaded.IgnoredStartupUpdateVersion)
+                ? null
+                : loaded.IgnoredStartupUpdateVersion.Trim();
             _settings.VideoDetailsVisibility = loaded.VideoDetailsVisibility ?? _settings.VideoDetailsVisibility;
             _settings.PlayerWindow = loaded.PlayerWindow ?? _settings.PlayerWindow;
         }
@@ -752,7 +854,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ApplySearchResultCoverLayout()
     {
-        SearchResultsColumn.MinWidth = _settings.LargeSearchResultCovers ? 280 : 236;
+        SearchResultsColumn.MinWidth = _settings.LargeSearchResultCovers ? 280 : 248;
         OnPropertyChanged(nameof(LargeSearchResultCovers));
     }
 

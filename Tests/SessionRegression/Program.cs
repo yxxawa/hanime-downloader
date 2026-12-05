@@ -43,6 +43,7 @@ internal static partial class Program
         await CheckFirstRequestAsync();
         await CheckChallengeRecoveryAsync();
         await CheckChallengeFastPathAsync();
+        await CheckSessionAuditFixesAsync();
         var session = new SiteSessionContext("hanime1.com");
         Check(session.BaseUri.Host == "hanime1.com", "configured host initializes request origin");
         foreach (var url in new[] { "https://hanime1.me/", "https://www.hanime1.me/search?q=x", "https://www.hanime1.com/", "https://hanime1.com/" })

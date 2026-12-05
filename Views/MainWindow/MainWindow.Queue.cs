@@ -113,17 +113,6 @@ public partial class MainWindow
         }
     }
 
-    private void QueueSourceButton_OnClick(object sender, RoutedEventArgs e)
-    {
-        if (SourcesList.SelectedItem is not VideoSource source)
-        {
-            StatusText.Text = "请先选择一个视频源。";
-            return;
-        }
-
-        QueueVideoSource(source);
-    }
-
     private const VideoDetailsLoadOptions QueueDetailsOptions =
         VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Meta | VideoDetailsLoadOptions.Sources;
 
@@ -354,8 +343,20 @@ public partial class MainWindow
     {
         try
         {
+            if (_isDownloadingQueue)
+            {
+                return;
+            }
+
             if (MessageBox.Show(this, "确定清空下载队列吗？", "清空下载队列", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             {
+                return;
+            }
+
+            // 模态弹窗运行嵌套消息循环期间，异步详情加载可能已启动队列；必须二次检查防止销毁在途 CTS。
+            if (_isDownloadingQueue)
+            {
+                StatusText.Text = "下载已开始，无法清空队列，请先暂停后再清空。";
                 return;
             }
 
@@ -555,7 +556,7 @@ public partial class MainWindow
             StageText = "等待",
             QueueStatusText = source is null ? "待解析视频源" : "等待中"
         };
-        item.TargetPath = CreateQueueTargetPath(item);
+        item.TargetPath = ReserveUniqueQueueTargetPath(CreateQueueTargetPath(item), item);
         return item;
     }
 
@@ -576,7 +577,16 @@ public partial class MainWindow
                 first.UploadDate, first.NamingTime), items.Count, first.NamingAuthor, first.NamingDate) { Owner = this };
         if (dialog.ShowDialog() != true) return;
         if (_isDownloadingQueue || items.Any(item => !_downloadQueue.Contains(item) || !CanChangeQueueNaming(item))) return;
-        // 先验证所有目标路径，再更新队列；不会移动、覆盖或删除任何现有下载。
+        // 先验证并去重所有目标路径，再更新队列；不会移动、覆盖或删除任何现有下载。
+        var reservedStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var selectedSet = items.ToHashSet();
+        foreach (var existing in _downloadQueue)
+        {
+            if (!selectedSet.Contains(existing) && !string.IsNullOrWhiteSpace(existing.TargetPath))
+            {
+                reservedStems.Add(DownloadService.GetTransportStreamOutputPath(existing.TargetPath));
+            }
+        }
         var changes = items.Select(item => new
         {
             Item = item,
@@ -586,8 +596,11 @@ public partial class MainWindow
         }).Select(change => new
         {
             change.Item, change.Author, change.Date, change.Time,
-            Path = CreateQueueTargetPath(change.Item.Title, change.Item.Type, change.Item.VideoId, change.Item.Quality,
-                dialog.NamingRule, change.Author, change.Date ?? change.Item.UploadDate, change.Time)
+            Path = ReserveUniqueQueueTargetPath(
+                CreateQueueTargetPath(change.Item.Title, change.Item.Type, change.Item.VideoId, change.Item.Quality,
+                    dialog.NamingRule, change.Author, change.Date ?? change.Item.UploadDate, change.Time),
+                change.Item,
+                reservedStems)
         }).ToList();
         foreach (var change in changes)
         {
@@ -624,10 +637,14 @@ public partial class MainWindow
     }
 
     private async Task<VideoSource?> ResolveQueueItemSourceAsync(DownloadQueueItem item, CancellationToken cancellationToken = default,
-        bool forceRefresh = false, bool backgroundRefresh = false)
+        bool forceRefresh = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var operationId = CreateOperationId("queuesource");
+        if (_apiClient is null && !_isWindowClosing)
+        {
+            InitSessionWithoutCf();
+        }
         var apiClient = _apiClient;
         if (apiClient is null || string.IsNullOrWhiteSpace(item.VideoId))
         {
@@ -639,8 +656,6 @@ public partial class MainWindow
         // Meta 使加载器读取 watch 页；已加载的完整详情仍可直接复用，不必逐个打开详情面板。
         var details = await GetOrLoadVideoDetailsAsync(item.VideoId, QueueDetailsOptions, cancellationToken, forceRefresh);
         cancellationToken.ThrowIfCancellationRequested();
-        // 会话恢复触发的后台解析可能比队列任务晚返回，不得改写在途任务的目标路径。
-        if (backgroundRefresh && (!ReferenceEquals(apiClient, _apiClient) || item.IsDownloading || !_downloadQueue.Contains(item))) return null;
         var requestedQuality = item.Quality;
         var source = SelectSourceForQueueItem(details?.Sources, item);
         if (source is null)
@@ -651,7 +666,7 @@ public partial class MainWindow
 
         if (requestedQuality > 0 && source.Quality != requestedQuality)
         {
-            // 请求的清晰度不存在：就近回退并明确提示，不再静默。
+            // 请求的清晰度不存在：就近回退并明确提示。
             LogInfo("queue", $"[{operationId}] 画质回退: videoId={item.VideoId}, {requestedQuality}p -> {source.Quality}p");
             item.QueueStatusText = $"等待中（画质回退 {requestedQuality}p→{source.Quality}p）";
         }
@@ -670,7 +685,7 @@ public partial class MainWindow
             (File.Exists(item.TargetPath) || File.Exists(item.TargetPath + ".tmp") || Directory.Exists(item.TargetPath + ".hls"));
         if (!hasExistingDownload)
         {
-            var regenerated = CreateQueueTargetPath(item);
+            var regenerated = ReserveUniqueQueueTargetPath(CreateQueueTargetPath(item), item);
             if (!string.Equals(regenerated, item.TargetPath, StringComparison.OrdinalIgnoreCase))
             {
                 item.TargetPath = regenerated;
@@ -757,16 +772,76 @@ public partial class MainWindow
 
         try
         {
+            // 重启后若后台启动会话尚未就绪，不要让 ResolveQueueItemSourceAsync 因 _apiClient == null 直接把任务判失败：
+            // 浏览器无有效 Cookie 时立即初始化会话，让首项直接触发验证弹窗并由验证流程接管取消后台启动；
+            // 浏览器已有有效 Cookie 时立即停止后台启动等待并同步 Cookie，直接开始下载。
+            if (_apiClient is null)
+            {
+                var queueToken = _downloadQueueCancellationTokenSource.Token;
+                var browser = GetSessionWindow();
+                var hasCookies = false;
+                try
+                {
+                    hasCookies = await browser.HasValidSessionCookiesAsync(queueToken);
+                }
+                catch (OperationCanceledException) when (_isPauseRequested || _isWindowClosing || queueToken.IsCancellationRequested)
+                {
+                    ResetQueueRunSummaryState();
+                    StatusText.Text = "下载队列已暂停。";
+                    return;
+                }
+                catch
+                {
+                    hasCookies = false;
+                }
+
+                if (_isWindowClosing || _isPauseRequested)
+                {
+                    ResetQueueRunSummaryState();
+                    StatusText.Text = "下载队列已暂停。";
+                    return;
+                }
+
+                if (!hasCookies)
+                {
+                    if (_apiClient is null) InitSessionWithoutCf();
+                }
+                else
+                {
+                    try
+                    {
+                        await StopBackgroundSessionWorkAsync(queueToken);
+                    }
+                    catch (OperationCanceledException) when (_isPauseRequested || _isWindowClosing || queueToken.IsCancellationRequested)
+                    {
+                        ResetQueueRunSummaryState();
+                        StatusText.Text = "下载队列已暂停。";
+                        return;
+                    }
+
+                    if (_isWindowClosing || _isPauseRequested)
+                    {
+                        ResetQueueRunSummaryState();
+                        StatusText.Text = "下载队列已暂停。";
+                        return;
+                    }
+
+                    if (_apiClient is null) InitSessionWithoutCf(browser.Cookies, browser.BrowserVersion);
+                }
+            }
+
             var maxConcurrentDownloads = Math.Clamp(_settings.MaxConcurrentDownloads, 1, 3);
             using var downloadGate = new SemaphoreSlim(maxConcurrentDownloads, maxConcurrentDownloads);
             var pendingItems = queueItems.ToList();
+            var countedRunItems = new HashSet<DownloadQueueItem>(queueItems);
+            var failedRunItems = new HashSet<DownloadQueueItem>();
             var runningTasks = new Dictionary<DownloadQueueItem, Task<QueueItemProcessResult>>();
 
             while (true)
             {
                 if (!useSelection && !_isPauseRequested)
                 {
-                    // 全队列模式：运行中新增的队列项会被收养；选中模式（单视频下载/重新解析）不收养。
+                    // 全队列模式：运行中新增的队列项会被收养；同步维护本轮总数与重试失败计数。
                     foreach (var newItem in _downloadQueue)
                     {
                         if (!pendingItems.Contains(newItem) && !runningTasks.ContainsKey(newItem)
@@ -774,26 +849,25 @@ public partial class MainWindow
                             && newItem.QueueState != DownloadQueueState.Error)
                         {
                             pendingItems.Add(newItem);
+                            if (countedRunItems.Add(newItem))
+                            {
+                                _queueRunTotalCount++;
+                            }
+                            if (failedRunItems.Remove(newItem))
+                            {
+                                _queueRunFailedCount = Math.Max(0, _queueRunFailedCount - 1);
+                            }
                         }
                     }
                 }
 
-                // Dispatch re-resolve items first (bypass concurrency limit), then normal items
-                var reResolveReady = pendingItems.Where(_reResolveItems.Contains).ToList();
-                foreach (var item in reResolveReady)
-                {
-                    if (!_isPauseRequested && !runningTasks.ContainsKey(item) && _downloadQueue.Contains(item))
-                    {
-                        pendingItems.Remove(item);
-                        DownloadQueueList.SelectedItem = item;
-                        runningTasks[item] = ProcessQueueItemAsync(item, operationId, downloadGate);
-                    }
-                }
-
+                // 严格按并发上限派发（重试项优先，但不再绕过并发上限一次性把整条队列变成蓝色加载中）。
                 while (!_isPauseRequested && pendingItems.Count > 0 && runningTasks.Count < maxConcurrentDownloads)
                 {
-                    var item = pendingItems[0];
-                    pendingItems.RemoveAt(0);
+                    var nextIndex = pendingItems.FindIndex(_reResolveItems.Contains);
+                    if (nextIndex < 0) nextIndex = 0;
+                    var item = pendingItems[nextIndex];
+                    pendingItems.RemoveAt(nextIndex);
                     if (!_downloadQueue.Contains(item) || item.QueueState == DownloadQueueState.Completed || item.QueueState == DownloadQueueState.Error)
                     {
                         _reResolveItems.Remove(item);
@@ -857,7 +931,10 @@ public partial class MainWindow
                         LogInfo("queue", $"[{operationId}] 队列项已移除: videoId={finishedItem.VideoId}");
                         break;
                     case QueueItemOutcome.Error:
-                        _queueRunFailedCount++;
+                        if (failedRunItems.Add(finishedItem))
+                        {
+                            _queueRunFailedCount++;
+                        }
                         ScheduleDownloadQueueSave();
                         StatusText.Text = $"下载失败，已跳过: {finishedItem.Title}";
                         LogInfo("queue", $"[{operationId}] 队列项失败并已跳过: videoId={finishedItem.VideoId}, failed={_queueRunFailedCount}");
@@ -951,11 +1028,14 @@ public partial class MainWindow
                     var verified = await EnsureVerifiedSessionAsync("下载前遇到 Cloudflare 验证，正在打开验证窗口...", queueCancellationToken, ex);
                     if (!verified)
                     {
-                        SetQueueItemVisualState(item, DownloadQueueState.Error, "失败", "验证失败");
-                        return QueueItemProcessResult.Error();
+                        SetQueueItemVisualState(item, DownloadQueueState.Paused, "暂停", "站点验证未完成");
+                        RequestQueuePause();
+                        return QueueItemProcessResult.Paused();
                     }
 
-                    source = await ResolveQueueItemSourceAsync(item, queueCancellationToken);
+                    SetQueueItemVisualState(item, DownloadQueueState.Resolving, "解析", "读取完整标题和视频源", showProgress: true, isProgressIndeterminate: true);
+                    UpdateQueueRuntimeSummaryUi();
+                    source = await ResolveQueueItemSourceAsync(item, queueCancellationToken, forceRefresh: true);
                 }
                 catch (OperationCanceledException) when (queueCancellationToken.IsCancellationRequested)
                 {
@@ -964,6 +1044,7 @@ public partial class MainWindow
                 }
                 catch (Exception innerEx) when (innerEx is not OperationCanceledException)
                 {
+                    LogError("queue", $"[{operationId}] 重验后解析队列项失败: videoId={item.VideoId}", innerEx);
                     item.HasError = true;
                     SetQueueItemVisualState(item, DownloadQueueState.Error, "失败", "重验后解析失败");
                     return QueueItemProcessResult.Error();
@@ -971,6 +1052,7 @@ public partial class MainWindow
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                LogError("queue", $"[{operationId}] 解析队列项失败: videoId={item.VideoId}", ex);
                 item.HasError = true;
                 SetQueueItemVisualState(item, DownloadQueueState.Error, "失败", "解析失败");
                 return QueueItemProcessResult.Error();
@@ -1077,6 +1159,11 @@ public partial class MainWindow
             var temporaryPath = targetPath + ".tmp";
             File.Delete(DownloadService.GetResumeMetadataPath(temporaryPath));
             File.Delete(temporaryPath);
+            var hlsDir = targetPath + ".hls";
+            if (Directory.Exists(hlsDir) && (File.GetAttributes(hlsDir) & FileAttributes.ReparsePoint) == 0)
+            {
+                Directory.Delete(hlsDir, recursive: true);
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException)
         {
@@ -1117,6 +1204,7 @@ public partial class MainWindow
 
             if (!_isDownloadingQueue && _downloadQueue.Count == 0)
             {
+                _hasPausedQueue = false;
                 ResetQueueRunSummaryState();
             }
 
@@ -1280,10 +1368,10 @@ public partial class MainWindow
 
         var activeItems = _downloadQueue.Where(item => item.IsDownloading).ToList();
         var activeProgressTotal = activeItems.Sum(item => Math.Max(0, Math.Min(100, item.ProgressValue ?? 0)) / 100d);
-        var overallProgress = (_queueRunCompletedCount + activeProgressTotal) / Math.Max(1, _queueRunTotalCount) * 100d;
+        var overallProgress = Math.Clamp((_queueRunCompletedCount + activeProgressTotal) / Math.Max(1, _queueRunTotalCount) * 100d, 0d, 100d);
         QueueOverallProgressBar.Visibility = Visibility.Visible;
         QueueOverallProgressBar.IsIndeterminate = _queueRunSummaryState == QueueRunSummaryState.Running && activeItems.Any(item => item.ShowProgress && item.IsProgressIndeterminate);
-        QueueOverallProgressBar.Value = Math.Max(0, Math.Min(100, overallProgress));
+        QueueOverallProgressBar.Value = overallProgress;
 
         var activeCount = activeItems.Count;
         var processedCount = Math.Min(_queueRunTotalCount, _queueRunCompletedCount + activeCount);

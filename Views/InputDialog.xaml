@@ -3,76 +3,77 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="输入"
         Width="420"
-        Height="180"
+        Height="194"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         Background="{DynamicResource ThemeDialogBackgroundBrush}">
-    <Window.Resources>
-        <Style TargetType="Button">
-            <Setter Property="Padding" Value="8,0"/>
-            <Setter Property="Height" Value="28"/>
-            <Setter Property="FontSize" Value="11"/>
-            <Setter Property="Background" Value="{DynamicResource ThemeSurfaceBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource ThemeInputBorderBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="2">
-                            <ContentPresenter HorizontalAlignment="Center"
-                                              VerticalAlignment="Center"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Background" Value="{DynamicResource ThemeAccentBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource ThemeAccentBrush}"/>
-            <Setter Property="Foreground" Value="White"/>
-        </Style>
-        <Style TargetType="TextBox">
-            <Setter Property="FontSize" Value="11"/>
-            <Setter Property="Padding" Value="7,0"/>
-        </Style>
-    </Window.Resources>
-    <Grid Margin="12">
+    <Grid x:Name="RootLayout">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock x:Name="PromptText"
-                   TextWrapping="Wrap"
-                   Foreground="{DynamicResource ThemeTextBrush}"
-                   FontSize="11"/>
+        <!-- Dedicated Slim 32px Custom Title Bar -->
+        <Border Grid.Row="0"
+                Height="32"
+                Background="{DynamicResource ThemeSidebarBackgroundBrush}"
+                BorderBrush="{DynamicResource ThemeBorderSubtleBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="12,0,6,0">
+            <DockPanel LastChildFill="True">
+                <Button x:Name="CloseButton"
+                        DockPanel.Dock="Right"
+                        Style="{StaticResource WindowCaptionCloseButtonStyle}"
+                        ToolTip="关闭">
+                    <Path Data="M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5" Width="9.5" Height="9.5"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.25" StrokeStartLineCap="Round"/>
+                </Button>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="{StaticResource AppIconImage}" Width="14" Height="14" Margin="0,0,7,0"/>
+                    <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}"
+                               VerticalAlignment="Center"
+                               FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource ThemeTextSecondaryBrush}"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
 
-        <TextBox x:Name="InputBox"
-                 Grid.Row="1"
-                 Margin="0,8,0,0"
-                 Height="28"
-                 VerticalContentAlignment="Center"
-                 Padding="7,0"/>
+        <StackPanel Grid.Row="1" Margin="20,12,20,14" VerticalAlignment="Center">
+            <TextBlock x:Name="PromptText"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource ThemeTextPrimaryBrush}"
+                       FontSize="13.5"
+                       FontWeight="Medium"/>
 
-        <StackPanel Grid.Row="3"
-                    Margin="0,14,0,0"
-                    Orientation="Horizontal"
-                    HorizontalAlignment="Right">
-            <Button Width="80"
-                    IsDefault="True"
-                    Click="ConfirmButton_OnClick"
-                    Content="确定"
-                    Style="{StaticResource PrimaryButtonStyle}"/>
-            <Button Width="80"
-                    Margin="6,0,0,0"
-                    IsCancel="True"
-                    Content="取消"/>
+            <TextBox x:Name="InputBox"
+                     Margin="0,10,0,0"
+                     Height="32"
+                     FontSize="13"
+                     Padding="10,0"/>
         </StackPanel>
+
+        <Border Grid.Row="2"
+                Padding="20,11"
+                Background="{DynamicResource ThemeSurfaceFooterBrush}"
+                BorderBrush="{DynamicResource ThemeBorderBrush}"
+                BorderThickness="0,1,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button MinWidth="70"
+                        Height="28"
+                        IsCancel="True"
+                        Content="取消"/>
+                <Button MinWidth="76"
+                        Height="28"
+                        Margin="8,0,0,0"
+                        IsDefault="True"
+                        Click="ConfirmButton_OnClick"
+                        Content="确定"
+                        Style="{StaticResource PrimaryButtonStyle}"/>
+            </StackPanel>
+        </Border>
     </Grid>
 </Window>
