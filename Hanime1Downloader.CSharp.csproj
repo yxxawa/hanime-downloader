@@ -16,8 +16,8 @@
     <CopyDocumentationFilesFromPackages>false</CopyDocumentationFilesFromPackages>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>5.1.4</Version>
-    <InformationalVersion>5.1.4</InformationalVersion>
+    <Version>5.1.5</Version>
+    <InformationalVersion>5.1.5</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 

@@ -38,19 +38,15 @@ public partial class MainWindow
         }
     }
 
-    /// <summary>按当前站点 + 自定义站点动态构建 watch 链接正则（修复：自定义站点粘贴链接失效）。</summary>
-    private Regex BuildVideoLinkRegex()
+    private bool TryExtractDirectVideoId(string input, out string videoId)
     {
-        var hosts = new List<string> { _settings.SiteHost };
-        hosts.AddRange(_settings.CustomSiteHosts.Where(host => !string.IsNullOrWhiteSpace(host)));
-        var hostKey = string.Join("|", hosts);
-        if (_cachedVideoLinkRegex is null || !string.Equals(_cachedVideoLinkRegexHost, hostKey, StringComparison.OrdinalIgnoreCase))
+        var extraHosts = new List<string?>(_settings.CustomSiteHosts.Count + 2)
         {
-            var pattern = @"https?://(?:" + string.Join("|", hosts.Select(Regex.Escape)) + @")/watch\?v=(\d+)";
-            _cachedVideoLinkRegex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-            _cachedVideoLinkRegexHost = hostKey;
-        }
-        return _cachedVideoLinkRegex;
+            _settings.SiteHost,
+            _cloudflareWindow?.SessionBaseUri.Host
+        };
+        extraHosts.AddRange(_settings.CustomSiteHosts);
+        return VideoLinkParser.TryExtractVideoId(input, extraHosts, out videoId);
     }
 
     private async void SearchButton_OnClick(object sender, RoutedEventArgs e)
@@ -63,20 +59,19 @@ public partial class MainWindow
         try
         {
             var keyword = GetSearchKeyword();
-            var directVideoMatch = BuildVideoLinkRegex().Match(keyword);
-            var isNumericId = !directVideoMatch.Success && System.Text.RegularExpressions.Regex.IsMatch(keyword.Trim(), @"^\d+$");
-            if (directVideoMatch.Success || isNumericId)
+            if (TryExtractDirectVideoId(keyword, out var videoId))
             {
-                var videoId = directVideoMatch.Success ? directVideoMatch.Groups[1].Value : keyword.Trim();
+                var sessionHost = _cloudflareWindow?.SessionBaseUri.Host ?? _settings.SiteHost;
                 var summary = new VideoSummary
                 {
                     VideoId = videoId,
                     Title = keyword,
-                    Url = $"https://{_settings.SiteHost}/watch?v={videoId}",
+                    Url = $"https://{sessionHost}/watch?v={videoId}",
                     CoverUrl = string.Empty
                 };
                 ResultsList.SelectedItem = null;
                 FavoritesList.SelectedItem = null;
+                RelatedList.SelectedItem = null;
                 await LoadDetailsAsync(summary);
                 return;
             }

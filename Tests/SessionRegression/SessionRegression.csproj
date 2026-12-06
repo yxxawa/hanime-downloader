@@ -13,6 +13,9 @@
     <Compile Include="../../Services/HanimeAccountService.cs" />
     <Compile Include="../../Services/CloudflareDetection.cs" />
     <Compile Include="../../Services/SimplifiedChineseConverter.cs" />
+    <Compile Include="../../Services/M3u8PlaylistParser.cs" />
+    <Compile Include="../../Services/VideoDurationProber.cs" />
+    <Compile Include="../../Services/VideoLinkParser.cs" />
     <Compile Include="../../Models/BrowserCookieRecord.cs" />
     <Compile Include="../../Models/BrowserFetchResult.cs" />
     <Compile Include="../../Models/Video*.cs" Exclude="../../Models/VideoDetailsLoadPolicy.cs" />

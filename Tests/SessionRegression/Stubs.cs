@@ -48,12 +48,10 @@ namespace Hanime1Downloader.CSharp.Views
             Status = response.Status, Html = response.Html, Title = response.Title, Challenge = response.Challenge,
             Url = string.IsNullOrEmpty(response.Url) ? new Uri(SessionBaseUri, url).AbsoluteUri : response.Url
         };
-        public Func<string, IReadOnlyDictionary<string, string>, string?, CancellationToken, Task<BrowserFetchResult?>>? DirectPostHandler { get; set; }
+        public Func<string, IReadOnlyDictionary<string, string>, string?, CancellationToken, Task<BrowserFetchResult?>>? PostHandler { get; set; }
         public Task<BrowserFetchResult?> PostFormInPageAsync(string url, IReadOnlyDictionary<string, string> fields,
-            string? csrfToken = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<BrowserFetchResult?> PostFormDirectAsync(string url, IReadOnlyDictionary<string, string> fields,
             string? csrfToken = null, CancellationToken cancellationToken = default) =>
-            DirectPostHandler is not null ? DirectPostHandler(url, fields, csrfToken, cancellationToken) : throw new NotImplementedException();
+            PostHandler is not null ? PostHandler(url, fields, csrfToken, cancellationToken) : throw new NotImplementedException();
         public Task ClearAuthCookiesKeepClearanceAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 }
@@ -64,5 +62,6 @@ namespace Hanime1Downloader.CSharp.Services
         public static readonly List<string> Messages = [];
         public static void Info(string category, string message) { Messages.Add(message); }
         public static void InfoThrottled(string category, string message, TimeSpan interval) { Messages.Add(message); }
+        public static void Error(string category, string message, Exception? exception = null) { Messages.Add(message); }
     }
 }

@@ -61,7 +61,8 @@ public static class AppLogger
 
     public static void Error(string category, string message, Exception? exception = null)
     {
-        Write("ERROR", category, message, exception);
+        // 异常/错误日志在 Release 下同样落盘（带 5MB 自动轮转），便于排查线上故障。
+        Write("ERROR", category, message, exception, enabled: true);
     }
 
     private static bool ShouldWrite(string category, string message, TimeSpan interval)

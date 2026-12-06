@@ -2,6 +2,8 @@
 using Hanime1Downloader.CSharp.Services;
 using Hanime1Downloader.CSharp.Views;
 using System.Collections.ObjectModel;
+using System.IO;
+using System.Text.Json;
 using System.Threading;
 using System.Windows;
 
@@ -11,6 +13,9 @@ public partial class MainWindow
 {
     private const string AccountFavoritesFolder = "账号收藏夹";
     private bool _startupAccountFavoritesSyncAttempted;
+    private bool _hasAccountFavoritesCache;
+    private bool _isAccountExpiredPromptOpen;
+    private bool _startupAccountExpiredPrompted;
     private int _accountSyncVersion;
     private CancellationTokenSource? _accountSyncCancellation;
     private readonly SemaphoreSlim _accountFavoriteGate = new(1, 1);
@@ -88,6 +93,72 @@ public partial class MainWindow
         UpdateFavoriteButtonState();
     }
 
+    private void LoadAccountFavoritesCache()
+    {
+        _hasAccountFavoritesCache = false;
+        _favoriteFolders[AccountFavoritesFolder] = [];
+
+        var cachePath = AppPaths.AccountFavoritesCacheFile(_settings.SiteHost, _settings.AccountUserId);
+        if (string.IsNullOrWhiteSpace(cachePath) || !File.Exists(cachePath))
+        {
+            return;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(cachePath));
+            List<VideoSummary> videos;
+            if (document.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                videos = ParseFavoriteVideos(document.RootElement);
+            }
+            else
+            {
+                var imported = ParseFavoriteImport(document.RootElement.GetRawText());
+                videos = imported.Values.SelectMany(list => list).ToList();
+            }
+
+            _favoriteFolders[AccountFavoritesFolder] = new ObservableCollection<VideoSummary>(videos);
+            _hasAccountFavoritesCache = true;
+        }
+        catch (Exception ex)
+        {
+            LogError("favorites-account", $"读取账号收藏夹本地缓存失败: {cachePath}", ex);
+            _favoriteFolders[AccountFavoritesFolder] = [];
+            _hasAccountFavoritesCache = false;
+        }
+    }
+
+    private bool TrySaveAccountFavoritesCache(string category, string failureMessage)
+    {
+        if (!IsAccountFavoritesMode)
+        {
+            return false;
+        }
+
+        var cachePath = AppPaths.AccountFavoritesCacheFile(_settings.SiteHost, _settings.AccountUserId);
+        if (string.IsNullOrWhiteSpace(cachePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var videos = _favoriteFolders.TryGetValue(AccountFavoritesFolder, out var favorites)
+                ? favorites
+                : Enumerable.Empty<VideoSummary>();
+            var records = GetFavoriteRecords(videos);
+            AtomicFile.WriteAllText(cachePath, JsonSerializer.Serialize(records, FavoritesJsonOptions));
+            _hasAccountFavoritesCache = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogError(category, failureMessage, ex);
+            return false;
+        }
+    }
+
     private async Task SyncAccountFavoritesOnStartupAsync()
     {
         if (_startupAccountFavoritesSyncAttempted || !IsAccountFavoritesMode)
@@ -96,29 +167,148 @@ public partial class MainWindow
         }
 
         _startupAccountFavoritesSyncAttempted = true;
-        await SyncAccountFavoritesAsync();
+        if (_hasAccountFavoritesCache)
+        {
+            // 启动时直接复用已保存的账号收藏夹缓存，不再每次打开都全量重新拉取；
+            // 仅在首次尚无本地缓存、新增/取消收藏或用户手动刷新时向远端同步。
+            if (_favoriteFolders.TryGetValue(AccountFavoritesFolder, out var cached) && cached.Count > 0)
+            {
+                PrimeThumbnails(cached);
+            }
+            return;
+        }
+
+        await SyncAccountFavoritesAsync(allowVerificationPrompt: false);
     }
 
-    private async Task<HanimeAccountIdentity> BindAccountAsync(string email, string password)
+    private async Task<HanimeAccountIdentity?> BindAccountInBrowserAsync(bool switchAccount, CancellationToken cancellationToken = default)
     {
         var browser = GetSessionWindow();
-        var accountService = GetAccountService();
-        var identity = await accountService.EnsureLoggedInAsync(email, password);
-        if (!await SyncVerifiedSessionAsync(browser, CancellationToken.None))
+        var identity = await RunBrowserAccountLoginAsync(browser, switchAccount, cancellationToken);
+        if (identity is null)
+        {
+            return null;
+        }
+
+        await browser.HasValidSessionCookiesAsync(cancellationToken);
+        if (!await SyncVerifiedSessionAsync(browser, cancellationToken))
             throw new InvalidOperationException("站点会话已切换，请重新绑定账号。");
+
+        try
+        {
+            var accountService = GetAccountService();
+            var email = await accountService.TryFetchAccountEmailAsync(identity.UserId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(email))
+            {
+                identity = identity with { Email = email };
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogInfo("favorites-account", $"绑定后读取账号邮箱跳过: {ex.Message}");
+        }
+
         return identity;
     }
 
-    private async Task SyncAccountFavoritesAsync()
+    /// <summary>仅在收到明确确认的账号登录失效异常（非 Cloudflare 拦截或网络异常）时弹窗提醒并支持一键重新登录。</summary>
+    private async Task HandleAccountSessionExpiredAsync(
+        AccountSessionExpiredException ex,
+        bool isStartupAutoSync,
+        Func<Task>? retryActionAsync = null)
+    {
+        if (_isWindowClosing || !IsAccountFavoritesMode || _isAccountExpiredPromptOpen)
+        {
+            return;
+        }
+
+        if (isStartupAutoSync && _startupAccountExpiredPrompted)
+        {
+            return;
+        }
+
+        _isAccountExpiredPromptOpen = true;
+        if (isStartupAutoSync)
+        {
+            _startupAccountExpiredPrompted = true;
+        }
+
+        try
+        {
+            StatusText.Text = ex.Message;
+            var answer = MessageBox.Show(
+                this,
+                "当前绑定账号的登录状态已失效，无法同步收藏夹或修改账号收藏。\n\n是否立即打开内置浏览器重新登录？",
+                "账号登录已失效",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Information);
+            if (answer != MessageBoxResult.Yes || _isWindowClosing || !IsAccountFavoritesMode)
+            {
+                return;
+            }
+
+            StatusText.Text = "正在打开内置浏览器重新登录账号...";
+            HanimeAccountIdentity? identity;
+            try
+            {
+                identity = await BindAccountInBrowserAsync(switchAccount: true);
+            }
+            catch (Exception bindEx)
+            {
+                if (!_isWindowClosing)
+                {
+                    LogError("favorites-account", "重新登录账号失败", bindEx);
+                    StatusText.Text = $"重新登录账号失败: {bindEx.Message}";
+                }
+                return;
+            }
+
+            if (_isWindowClosing || !IsAccountFavoritesMode)
+            {
+                return;
+            }
+
+            if (identity is null)
+            {
+                StatusText.Text = "已取消重新登录，你也可以稍后在「设置 → 站点与收藏」中重新登录。";
+                return;
+            }
+
+            _settings.AccountUserId = identity.UserId;
+            _settings.AccountUserName = identity.UserName;
+            if (!string.IsNullOrWhiteSpace(identity.Email))
+            {
+                _settings.AccountEmail = identity.Email;
+            }
+            SaveSettings();
+            _startupAccountExpiredPrompted = false;
+            StatusText.Text = $"已重新登录账号 {identity.UserName}，正在同步收藏夹...";
+        }
+        finally
+        {
+            _isAccountExpiredPromptOpen = false;
+        }
+
+        if (retryActionAsync is not null && !_isWindowClosing && IsAccountFavoritesMode)
+        {
+            await retryActionAsync();
+        }
+    }
+
+    private async Task SyncAccountFavoritesAsync(bool allowVerificationPrompt = true)
     {
         if (!IsAccountFavoritesMode || _isWindowClosing)
         {
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(_settings.AccountEmail))
+        if (string.IsNullOrWhiteSpace(_settings.AccountUserId) && string.IsNullOrWhiteSpace(_settings.AccountEmail))
         {
-            StatusText.Text = "同步账号模式需要在设置中填写账号邮箱。";
+            StatusText.Text = "同步账号模式需要在设置中绑定账号。";
             return;
         }
 
@@ -131,6 +321,7 @@ public partial class MainWindow
         }
         var syncVersion = Interlocked.Increment(ref _accountSyncVersion);
         var syncSiteHost = _settings.SiteHost;
+        var syncUserId = _settings.AccountUserId;
         var syncEmail = _settings.AccountEmail;
 
         bool IsStillCurrent() =>
@@ -139,24 +330,54 @@ public partial class MainWindow
             syncVersion == Volatile.Read(ref _accountSyncVersion) &&
             IsAccountFavoritesMode &&
             string.Equals(syncSiteHost, _settings.SiteHost, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(syncUserId, _settings.AccountUserId, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(syncEmail, _settings.AccountEmail, StringComparison.OrdinalIgnoreCase);
 
         try
         {
             StatusText.Text = "正在同步账号收藏夹...";
-            var browser = GetSessionWindow();
-            var accountService = GetAccountService();
-            var account = await accountService.EnsureLoggedInAsync(
-                syncEmail,
-                string.Empty,
-                syncCts.Token);
-            if (!IsStillCurrent()) return;
+            async Task<(HanimeAccountIdentity Account, IReadOnlyList<VideoSummary> Videos)?> FetchAccountAndFavoritesAsync()
+            {
+                var browser = GetSessionWindow();
+                var accountService = GetAccountService();
+                var account = await accountService.EnsureSessionAccountAsync(
+                    syncEmail,
+                    syncCts.Token,
+                    knownUserId: syncUserId,
+                    knownUserName: _settings.AccountUserName);
+                if (!IsStillCurrent()) return null;
 
-            // 登录响应里的 Set-Cookie 已进入 WebView2；导出后同时更新站点 Cookie 缓存与 HttpClient。
-            if (!await SyncVerifiedSessionAsync(browser, syncCts.Token) || !IsStillCurrent()) return;
+                // 登录响应里的 Set-Cookie 已进入 WebView2；导出后同时更新站点 Cookie 缓存与 HttpClient。
+                if (!await SyncVerifiedSessionAsync(browser, syncCts.Token) || !IsStillCurrent()) return null;
 
-            var videos = await accountService.FetchFavoriteVideosAsync(account.UserId, syncCts.Token);
-            if (!IsStillCurrent()) return;
+                var videos = await accountService.FetchFavoriteVideosAsync(account.UserId, syncCts.Token);
+                if (!IsStillCurrent()) return null;
+                return (account, videos);
+            }
+
+            (HanimeAccountIdentity Account, IReadOnlyList<VideoSummary> Videos)? synced;
+            try
+            {
+                synced = await FetchAccountAndFavoritesAsync();
+            }
+            catch (Exception ex) when (allowVerificationPrompt && IsCloudflareSessionError(ex) && IsStillCurrent())
+            {
+                var verified = await EnsureVerifiedSessionAtSiteRootAsync(
+                    "同步账号收藏夹遇到 Cloudflare 验证，正在打开验证窗口...",
+                    syncCts.Token,
+                    ex);
+                if (!IsStillCurrent()) return;
+                if (!verified)
+                {
+                    StatusText.Text = "站点验证未完成，账号收藏夹同步已取消。";
+                    return;
+                }
+
+                synced = await FetchAccountAndFavoritesAsync();
+            }
+
+            if (synced is not { } result || !IsStillCurrent()) return;
+            var (account, videos) = result;
 
             _favoriteFolders.Clear();
             if (!string.IsNullOrWhiteSpace(account.Email))
@@ -168,11 +389,13 @@ public partial class MainWindow
             SaveSettings();
             ApplyDownloadedFlags(videos);
             _favoriteFolders[AccountFavoritesFolder] = new ObservableCollection<VideoSummary>(videos);
+            TrySaveAccountFavoritesCache("favorites-account", "保存账号收藏夹本地缓存失败");
             RefreshFavoriteFolders(AccountFavoritesFolder);
             RefreshFavoritesView();
             UpdateFavoriteButtonState();
             PrimeThumbnails(videos);
 
+            _startupAccountExpiredPrompted = false;
             StatusText.Text = $"账号收藏夹已同步：{videos.Count} 个视频。";
             LogInfo("favorites-account", $"账号收藏夹同步完成: user={account.UserId}, count={videos.Count}");
         }
@@ -182,6 +405,17 @@ public partial class MainWindow
         catch (Exception ex) when (syncCts.IsCancellationRequested || _isWindowClosing)
         {
             LogInfo("favorites-account", $"账号收藏夹同步已取消: {ex.Message}");
+        }
+        catch (AccountSessionExpiredException ex)
+        {
+            if (IsStillCurrent())
+            {
+                LogError("favorites-account", "账号登录状态已失效（收藏夹同步）", ex);
+                await HandleAccountSessionExpiredAsync(
+                    ex,
+                    isStartupAutoSync: !allowVerificationPrompt,
+                    retryActionAsync: () => SyncAccountFavoritesAsync(allowVerificationPrompt: true));
+            }
         }
         catch (Exception ex)
         {
@@ -229,6 +463,10 @@ public partial class MainWindow
             return;
         }
 
+        AccountSessionExpiredException? expiredFailure = null;
+        var shouldRefreshAfterMutation = false;
+        var expectedSiteHost = string.Empty;
+        var expectedUserId = string.Empty;
         await _accountFavoriteGate.WaitAsync();
         try
         {
@@ -243,8 +481,8 @@ public partial class MainWindow
                 return;
             }
 
-            var expectedSiteHost = _settings.SiteHost;
-            var expectedUserId = _settings.AccountUserId;
+            expectedSiteHost = _settings.SiteHost;
+            expectedUserId = _settings.AccountUserId;
             bool IsSameAccountContext() =>
                 !_isWindowClosing &&
                 IsAccountFavoritesMode &&
@@ -256,6 +494,7 @@ public partial class MainWindow
                 ? videos[0].VideoId
                 : _currentDetails?.VideoId ?? GetSelectedVideoSummary()?.VideoId;
             var changedCount = 0;
+            var succeededCount = 0;
             Exception? failure = null;
 
             foreach (var video in videos)
@@ -298,10 +537,37 @@ public partial class MainWindow
 
                 try
                 {
-                    var success = await accountService.SetFavoriteAsync(
-                        video.VideoId,
-                        shouldBeFavorite,
-                        expectedUserId);
+                    bool success;
+                    try
+                    {
+                        success = await accountService.SetFavoriteAsync(
+                            video.VideoId,
+                            shouldBeFavorite,
+                            expectedUserId);
+                    }
+                    catch (Exception ex) when (IsCloudflareSessionError(ex) && IsSameAccountContext())
+                    {
+                        var verified = await EnsureVerifiedSessionAtSiteRootAsync(
+                            "账号收藏操作遇到 Cloudflare 验证，正在打开验证窗口...",
+                            CancellationToken.None,
+                            ex);
+                        if (!IsSameAccountContext())
+                        {
+                            return;
+                        }
+
+                        if (!verified)
+                        {
+                            throw new InvalidOperationException("站点验证未完成，账号收藏未生效。");
+                        }
+
+                        accountService = GetAccountService();
+                        success = await accountService.SetFavoriteAsync(
+                            video.VideoId,
+                            shouldBeFavorite,
+                            expectedUserId);
+                    }
+
                     if (!IsSameAccountContext())
                     {
                         // 等待接口期间用户切换了模式/站点/账号，不再修改当前收藏夹集合。
@@ -311,6 +577,7 @@ public partial class MainWindow
                     {
                         throw new InvalidOperationException($"收藏接口未确认视频 {video.VideoId} 的操作结果。");
                     }
+                    succeededCount++;
                 }
                 catch (Exception ex)
                 {
@@ -347,19 +614,49 @@ public partial class MainWindow
             }
 
             UpdateFavoriteButtonState(targetVideoId);
+            if (succeededCount > 0)
+            {
+                TrySaveAccountFavoritesCache("favorites-account", "保存账号收藏夹本地缓存失败");
+            }
+
             if (failure is not null)
             {
                 StatusText.Text = $"账号收藏操作失败: {failure.Message}";
+                expiredFailure = failure as AccountSessionExpiredException;
                 return;
             }
 
+            _startupAccountExpiredPrompted = false;
+            shouldRefreshAfterMutation = succeededCount > 0;
             StatusText.Text = shouldBeFavorite
-                ? $"已通过账号接口收藏 {changedCount} 个视频。"
-                : $"已通过账号接口取消收藏 {changedCount} 个视频。";
+                ? $"已通过账号接口收藏 {Math.Max(changedCount, succeededCount)} 个视频，正在刷新收藏夹..."
+                : $"已通过账号接口取消收藏 {Math.Max(changedCount, succeededCount)} 个视频，正在刷新收藏夹...";
         }
         finally
         {
             _accountFavoriteGate.Release();
+        }
+
+        if (shouldRefreshAfterMutation &&
+            !_isWindowClosing &&
+            IsAccountFavoritesMode &&
+            string.Equals(expectedSiteHost, _settings.SiteHost, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(expectedUserId, _settings.AccountUserId, StringComparison.OrdinalIgnoreCase))
+        {
+            await SyncAccountFavoritesAsync(allowVerificationPrompt: true);
+            return;
+        }
+
+        if (expiredFailure is not null)
+        {
+            await HandleAccountSessionExpiredAsync(
+                expiredFailure,
+                isStartupAutoSync: false,
+                retryActionAsync: async () =>
+                {
+                    await SyncAccountFavoritesAsync(allowVerificationPrompt: true);
+                    await SetAccountFavoriteAsync(videos, shouldBeFavorite);
+                });
         }
     }
 

@@ -22,11 +22,10 @@ public partial class SettingsDialog : Window
     ];
 
     private readonly ObservableCollection<SiteOption> _siteOptions = [];
-    private readonly Func<string, string, Task<HanimeAccountIdentity>>? _bindAccountAsync;
+    private readonly Func<bool, CancellationToken, Task<HanimeAccountIdentity?>>? _bindAccountAsync;
     private readonly string _originalSite;
     private bool _ready;
     private bool _closed;
-    private bool _editingAccount;
     private bool _isBindingAccount;
     private CancellationTokenSource? _bindAccountCts;
     private string _boundEmail;
@@ -39,7 +38,7 @@ public partial class SettingsDialog : Window
     public HanimeAccountIdentity? BoundAccountIdentity =>
         HasBoundAccount ? new HanimeAccountIdentity(_boundUserId, _boundUserName, _boundEmail) : null;
 
-    public SettingsDialog(AppSettings currentSettings, Func<string, string, Task<HanimeAccountIdentity>>? bindAccountAsync = null)
+    public SettingsDialog(AppSettings currentSettings, Func<bool, CancellationToken, Task<HanimeAccountIdentity?>>? bindAccountAsync = null)
     {
         _bindAccountAsync = bindAccountAsync;
         _originalSite = NormalizeSiteHost(currentSettings.SiteHost) ?? PresetSites[0].Value;
@@ -86,7 +85,6 @@ public partial class SettingsDialog : Window
             try { _bindAccountCts?.Cancel(); } catch (ObjectDisposedException) { }
             _bindAccountCts?.Dispose();
             _bindAccountCts = null;
-            AccountPasswordBox.Clear();
         };
         VersionText.Text = "v" + UpdateChecker.GetCurrentVersion();
         foreach (var option in PresetSites) _siteOptions.Add(option);
@@ -107,7 +105,6 @@ public partial class SettingsDialog : Window
         MaxRetriesCombo.SelectedValue = Math.Clamp(Settings.MaxRetries, 0, 8).ToString();
         FavoritesAccountRadio.IsChecked = Settings.FavoritesMode == AppSettings.AccountFavoritesMode;
         FavoritesLocalRadio.IsChecked = FavoritesAccountRadio.IsChecked != true;
-        AccountEmailBox.Text = Settings.AccountEmail;
         ShowListCoversCheckBox.IsChecked = Settings.ShowListCovers;
         LargeSearchResultCoversCheckBox.IsChecked = Settings.LargeSearchResultCovers;
         PersistQueueCheckBox.IsChecked = Settings.PersistDownloadQueue;
@@ -137,7 +134,7 @@ public partial class SettingsDialog : Window
     }
 
     private bool IsAccountMode => FavoritesAccountRadio.IsChecked == true;
-    private bool HasBoundAccount => !string.IsNullOrWhiteSpace(_boundUserId) && !string.IsNullOrWhiteSpace(_boundEmail);
+    private bool HasBoundAccount => !string.IsNullOrWhiteSpace(_boundUserId);
     private string? SelectedSite => (SiteCombo.SelectedItem as SiteOption)?.Value;
     private bool IsOriginalSite => string.Equals(SelectedSite, _originalSite, StringComparison.OrdinalIgnoreCase);
     private string EffectiveDownloadPath => string.IsNullOrWhiteSpace(DownloadPathBox.Text) ? AppSettings.DefaultDownloadPath : DownloadPathBox.Text.Trim();
@@ -175,77 +172,50 @@ public partial class SettingsDialog : Window
 
         AccountOptionsPanel.Visibility = Visible(IsAccountMode);
         AccountSiteMismatchPanel.Visibility = Visible(!IsOriginalSite);
-        BoundAccountPanel.Visibility = Visible(IsOriginalSite && HasBoundAccount && !_editingAccount);
-        AccountForm.Visibility = Visible(IsOriginalSite && (!HasBoundAccount || _editingAccount));
-        AccountForm.IsEnabled = canEdit;
-        CancelAccountEditButton.Visibility = Visible(HasBoundAccount);
+        BoundAccountPanel.Visibility = Visible(IsOriginalSite && HasBoundAccount);
+        UnboundAccountPanel.Visibility = Visible(IsOriginalSite && !HasBoundAccount);
+        var canBind = canEdit && _bindAccountAsync is not null && IsAccountMode && IsOriginalSite;
+        BindAccountButton.IsEnabled = canBind;
+        EditAccountButton.IsEnabled = canBind;
+        var displayName = !string.IsNullOrWhiteSpace(_boundUserName)
+            ? _boundUserName
+            : (!string.IsNullOrWhiteSpace(_boundEmail) ? _boundEmail : _boundUserId);
         AccountStatusText.Text = HasBoundAccount
-            ? $"已绑定 · {(string.IsNullOrWhiteSpace(_boundUserName) ? _boundEmail : _boundUserName)}（ID: {_boundUserId}）"
+            ? $"已绑定 · {displayName}（ID: {_boundUserId}）"
             : string.Empty;
-        UpdateBindButton();
-    }
-
-    private void AccountCredential_OnChanged(object sender, RoutedEventArgs e)
-    {
-        if (_ready) UpdateBindButton();
-    }
-
-    private void UpdateBindButton()
-    {
-        BindAccountButton.IsEnabled = !_isBindingAccount && _bindAccountAsync is not null && IsAccountMode && IsOriginalSite &&
-            !string.IsNullOrWhiteSpace(AccountEmailBox.Text) && !string.IsNullOrWhiteSpace(AccountPasswordBox.Password);
     }
 
     private void UseLocalFavorites_OnClick(object sender, RoutedEventArgs e) => FavoritesLocalRadio.IsChecked = true;
 
-    private void EditAccount_OnClick(object sender, RoutedEventArgs e)
-    {
-        _editingAccount = true;
-        SetFeedback(AccountFeedbackText, string.Empty);
-        UpdateSiteAndAccountUi();
-        AccountEmailBox.Focus();
-        AccountEmailBox.SelectAll();
-    }
+    private async void EditAccount_OnClick(object sender, RoutedEventArgs e) => await RunAccountBindAsync(switchAccount: true);
 
-    private void CancelAccountEdit_OnClick(object sender, RoutedEventArgs e)
-    {
-        _editingAccount = false;
-        AccountEmailBox.Text = _boundEmail;
-        AccountPasswordBox.Clear();
-        SetFeedback(AccountFeedbackText, string.Empty);
-        UpdateSiteAndAccountUi();
-        EditAccountButton.Focus();
-    }
+    private async void BindAccountButton_OnClick(object sender, RoutedEventArgs e) => await RunAccountBindAsync(switchAccount: false);
 
-    private void AccountPasswordBox_OnPreviewKeyDown(object sender, KeyEventArgs e)
+    private async Task RunAccountBindAsync(bool switchAccount)
     {
-        if (e.Key != Key.Enter) return;
-        e.Handled = true;
-        if (BindAccountButton.IsEnabled) BindAccountButton_OnClick(sender, e);
-    }
-
-    private async void BindAccountButton_OnClick(object sender, RoutedEventArgs e)
-    {
-        if (!BindAccountButton.IsEnabled || _bindAccountAsync is null) return;
-        var email = AccountEmailBox.Text.Trim();
-        var password = AccountPasswordBox.Password;
+        if (_isBindingAccount || _bindAccountAsync is null || !IsAccountMode || !IsOriginalSite) return;
         _isBindingAccount = true;
         UpdateSiteAndAccountUi();
-        SetFeedback(AccountFeedbackText, "正在绑定账号…");
+        SetFeedback(AccountFeedbackText, switchAccount
+            ? "正在打开内置浏览器切换账号，请在页面中完成人机验证并登录…"
+            : "正在打开内置浏览器，请在页面中完成人机验证并登录…");
         _bindAccountCts?.Cancel();
         _bindAccountCts?.Dispose();
         var cts = new CancellationTokenSource();
         _bindAccountCts = cts;
         try
         {
-            var identity = await _bindAccountAsync(email, password).WaitAsync(cts.Token);
+            var identity = await _bindAccountAsync(switchAccount, cts.Token).WaitAsync(cts.Token);
             if (_closed || cts.IsCancellationRequested) return;
-            _boundEmail = string.IsNullOrWhiteSpace(identity.Email) ? email : identity.Email;
+            if (identity is null)
+            {
+                SetFeedback(AccountFeedbackText, "已取消账号登录。");
+                return;
+            }
+
+            _boundEmail = identity.Email;
             _boundUserId = identity.UserId;
             _boundUserName = identity.UserName;
-            AccountEmailBox.Text = _boundEmail;
-            AccountPasswordBox.Clear();
-            _editingAccount = false;
             AccountBindingChanged = true;
             SetFeedback(AccountFeedbackText, "账号已绑定。点击「保存设置」应用收藏来源。");
         }
@@ -407,9 +377,9 @@ public partial class SettingsDialog : Window
             ShowValidation(SitePage, "切换站点时，请先选择本地收藏。保存后可在新站点绑定。", FavoritesLocalRadio);
             return;
         }
-        if (IsAccountMode && (!HasBoundAccount || (_editingAccount && !string.Equals(AccountEmailBox.Text.Trim(), _boundEmail, StringComparison.OrdinalIgnoreCase))))
+        if (IsAccountMode && !HasBoundAccount)
         {
-            ShowValidation(SitePage, "请先绑定账号，或取消尚未完成的账号更换。", AccountEmailBox);
+            ShowValidation(SitePage, "请先点击「登录并绑定账号」完成账号绑定。", BindAccountButton);
             return;
         }
 
@@ -421,7 +391,7 @@ public partial class SettingsDialog : Window
         Settings.ShowListCovers = ShowListCoversCheckBox.IsChecked == true;
         Settings.LargeSearchResultCovers = LargeSearchResultCoversCheckBox.IsChecked == true;
         Settings.FavoritesMode = IsAccountMode ? AppSettings.AccountFavoritesMode : AppSettings.LocalFavoritesMode;
-        Settings.AccountEmail = IsOriginalSite ? (HasBoundAccount ? _boundEmail : AccountEmailBox.Text.Trim()) : string.Empty;
+        Settings.AccountEmail = IsOriginalSite && HasBoundAccount ? _boundEmail : string.Empty;
         Settings.AccountUserId = IsOriginalSite && HasBoundAccount ? _boundUserId : string.Empty;
         Settings.AccountUserName = IsOriginalSite && HasBoundAccount ? _boundUserName : string.Empty;
         Settings.ThemeMode = ThemeModeCombo.SelectedValue as string ?? "light";

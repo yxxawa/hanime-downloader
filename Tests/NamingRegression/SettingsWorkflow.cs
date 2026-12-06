@@ -23,11 +23,18 @@ internal static partial class Program
             CustomSiteHosts = ["saved.example.invalid"], ShowListCovers = false, LargeSearchResultCovers = true
         };
         var bindingCalls = 0;
-        var dialog = new SettingsDialog(original, (email, password) =>
+        var lastSwitchAccount = false;
+        var returnNullOnce = true;
+        var dialog = new SettingsDialog(original, (switchAccount, _) =>
         {
             bindingCalls++;
-            Check(email == "new@example.invalid" && password == "synthetic", "binding receives the entered draft credentials");
-            return Task.FromResult(new HanimeAccountIdentity(UserId: "18", UserName: "新账号", Email: email));
+            lastSwitchAccount = switchAccount;
+            if (returnNullOnce)
+            {
+                returnNullOnce = false;
+                return Task.FromResult<HanimeAccountIdentity?>(null);
+            }
+            return Task.FromResult<HanimeAccountIdentity?>(new HanimeAccountIdentity(UserId: "18", UserName: "新账号", Email: "new@example.invalid"));
         });
         var pages = Find<TabControl>(dialog, "SettingsPages");
         Check(pages.Items.Count == 5 && pages.TabStripPlacement == Dock.Left, "settings has five categories in a left sidebar");
@@ -49,25 +56,21 @@ internal static partial class Program
         Capture(content, "artifacts/settings-appearance-dark-min.png", 646, 484);
         app.Resources.MergedDictionaries[0] = light;
 
-        var form = Find<Grid>(dialog, "AccountForm");
+        var unboundPanel = Find<StackPanel>(dialog, "UnboundAccountPanel");
         var identity = Find<Grid>(dialog, "BoundAccountPanel");
-        Check(form.Visibility == Visibility.Collapsed && identity.Visibility == Visibility.Visible,
-            "a bound account shows its identity without showing credential inputs");
+        Check(unboundPanel.Visibility == Visibility.Collapsed && identity.Visibility == Visibility.Visible,
+            "a bound account shows its identity and hides the unbound login panel");
         pages.SelectedItem = sitePage;
         ClickSetting(dialog, "EditAccount_OnClick");
-        var email = Find<TextBox>(dialog, "AccountEmailBox");
-        var password = Find<PasswordBox>(dialog, "AccountPasswordBox");
-        email.Text = "discard@example.invalid";
-        password.Password = "discard";
-        ClickSetting(dialog, "CancelAccountEdit_OnClick");
-        Check(form.Visibility == Visibility.Collapsed && email.Text == original.AccountEmail && password.Password.Length == 0,
-            "canceling an account edit restores the bound email and clears the password");
+        Check(bindingCalls == 1 && lastSwitchAccount && !dialog.AccountBindingChanged &&
+              Find<TextBlock>(dialog, "AccountFeedbackText").Text.Contains("已取消"),
+            "canceling browser login preserves existing bound account without error");
         ClickSetting(dialog, "EditAccount_OnClick");
-        email.Text = "new@example.invalid";
-        password.Password = "synthetic";
-        ClickSetting(dialog, "BindAccountButton_OnClick");
-        Check(bindingCalls == 1 && dialog.AccountBindingChanged && password.Password.Length == 0 && form.Visibility == Visibility.Collapsed,
-            "binding updates the visible identity and hides the cleared password form");
+        Check(bindingCalls == 2 && lastSwitchAccount && dialog.AccountBindingChanged &&
+              dialog.BoundAccountIdentity?.UserId == "18" &&
+              Find<TextBlock>(dialog, "AccountStatusText").Text.Contains("新账号") &&
+              unboundPanel.Visibility == Visibility.Collapsed && identity.Visibility == Visibility.Visible,
+            "switching account via built-in browser updates the bound identity");
 
         var combo = Find<ComboBox>(dialog, "SiteCombo");
         var custom = Find<TextBox>(dialog, "CustomSiteBox");
@@ -81,7 +84,7 @@ internal static partial class Program
             "saving cannot silently discard an unsubmitted custom-site draft");
         ClickSetting(dialog, "AddCustomSite_OnClick");
         Check(combo.Items.Count == count + 1 && (string?)combo.SelectedValue == "new.example.invalid" &&
-              Find<StackPanel>(dialog, "AccountSiteMismatchPanel").Visibility == Visibility.Visible && form.Visibility == Visibility.Collapsed,
+              Find<StackPanel>(dialog, "AccountSiteMismatchPanel").Visibility == Visibility.Visible && unboundPanel.Visibility == Visibility.Collapsed,
             "pasted links add only the domain and expose the site-switch account guidance");
         custom.Text = "new.example.invalid";
         ClickSetting(dialog, "AddCustomSite_OnClick");
@@ -112,5 +115,27 @@ internal static partial class Program
               dialog.Settings.AccountUserId.Length == 0 && dialog.Settings.FavoritesMode == AppSettings.LocalFavoritesMode &&
               original.CustomSiteHosts.SequenceEqual(new[] { "saved.example.invalid" }) && original.AccountUserId == "17",
             "saving applies the chosen site and clears old-site binding without mutating the original settings");
+
+        // Unbound account mode shows browser login button and binds with switchAccount=false.
+        var unboundDialog = new SettingsDialog(new AppSettings
+        {
+            SiteHost = "hanime1.me", FavoritesMode = AppSettings.AccountFavoritesMode
+        }, (switchAccount, _) =>
+        {
+            Check(!switchAccount, "initial account bind launches browser login with switchAccount=false");
+            return Task.FromResult<HanimeAccountIdentity?>(new HanimeAccountIdentity("21", "首绑用户", string.Empty));
+        });
+        try
+        {
+            Check(Find<StackPanel>(unboundDialog, "UnboundAccountPanel").Visibility == Visibility.Visible &&
+                  Find<Grid>(unboundDialog, "BoundAccountPanel").Visibility == Visibility.Collapsed,
+                "an unbound account displays the built-in browser login button");
+            ClickSetting(unboundDialog, "BindAccountButton_OnClick");
+            Check(unboundDialog.AccountBindingChanged &&
+                  unboundDialog.BoundAccountIdentity?.UserId == "21" &&
+                  Find<Grid>(unboundDialog, "BoundAccountPanel").Visibility == Visibility.Visible,
+                "binding without email still marks account bound via user ID");
+        }
+        finally { unboundDialog.Close(); }
     }
 }

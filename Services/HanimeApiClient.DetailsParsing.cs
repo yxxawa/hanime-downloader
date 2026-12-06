@@ -113,8 +113,8 @@ public sealed partial class HanimeApiClient
             var infoText = HtmlEntity.DeEntitize(infoPanel?.InnerText?.Trim() ?? string.Empty);
             details.UploadDate = ToDisplayText(ExtractFirstMatch(infoText, DateRegex()));
             details.Views = ToDisplayText(ExtractFirstMatch(infoText, ViewsRegex()));
-            details.Duration = ToDisplayText(doc.DocumentNode.SelectSingleNode("//div[contains(@class, 'card-mobile-duration')]")?.InnerText?.Trim());
-            details.Likes = ToDisplayText(doc.DocumentNode.SelectSingleNode("//*[@id='video-like-btn']")?.InnerText?.Trim());
+            details.Duration = ExtractWatchDuration(doc, videoId, infoText);
+            details.Likes = ExtractLikesText(doc.DocumentNode.SelectSingleNode("//*[@id='video-like-btn']"));
             details.Description = ToDisplayText(doc.DocumentNode.SelectSingleNode("//div[contains(@class, 'video-caption-text')]")?.InnerText?.Trim());
         }
 
@@ -233,7 +233,8 @@ public sealed partial class HanimeApiClient
                 VideoId = videoId,
                 Title = title,
                 Url = $"{_siteBase}/watch?v={videoId}",
-                CoverUrl = ExtractCoverUrl(coverNode)
+                CoverUrl = ExtractCoverUrl(coverNode),
+                Duration = ExtractCardDuration(item)
             });
         }
 
@@ -459,6 +460,211 @@ public sealed partial class HanimeApiClient
         }
 
         return string.IsNullOrWhiteSpace(rawUrl) ? string.Empty : NormalizeUrl(HttpUtility.HtmlDecode(rawUrl).Trim());
+    }
+
+    private static readonly Regex LeadingIconLigatureRegex = new(
+        @"^(?:thumb_up(?:_off_alt|_alt)?|thumb_down(?:_off_alt|_alt)?|favorite(?:_border|_outline)?|like)\s*",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex JsonLdDurationRegex = new(
+        @"""duration""\s*:\s*""([^""]+)""|""duration""\s*:\s*(\d+(?:\.\d+)?)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ExplicitDurationLabelRegex = new(
+        @"(?:時長|时长|片長|片长)\s*[:：]?\s*(\d{1,2}:\d{2}(?::\d{2})?)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>提取点赞按钮文本，剔除 Material Icons 图标字体（如 thumb_up）等非展示字段。</summary>
+    internal static string ExtractLikesText(HtmlNode? likeNode)
+    {
+        if (likeNode is null)
+        {
+            return string.Empty;
+        }
+
+        var parts = new List<string>();
+        CollectVisibleTextExcludingIcons(likeNode, parts);
+        var raw = string.Join(" ", parts.Select(part => part.Trim()).Where(part => part.Length > 0));
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            raw = HtmlEntity.DeEntitize(likeNode.InnerText ?? string.Empty).Trim();
+        }
+
+        raw = Regex.Replace(raw, @"\s+", " ").Trim();
+        raw = LeadingIconLigatureRegex.Replace(raw, string.Empty).Trim();
+        return ToDisplayText(raw);
+    }
+
+    private static void CollectVisibleTextExcludingIcons(HtmlNode node, List<string> parts)
+    {
+        foreach (var child in node.ChildNodes)
+        {
+            if (child.NodeType == HtmlNodeType.Text)
+            {
+                var decoded = HtmlEntity.DeEntitize(child.InnerText ?? string.Empty).Trim();
+                if (!string.IsNullOrWhiteSpace(decoded))
+                {
+                    parts.Add(decoded);
+                }
+                continue;
+            }
+
+            if (child.NodeType != HtmlNodeType.Element)
+            {
+                continue;
+            }
+
+            if (IsIconElement(child))
+            {
+                continue;
+            }
+
+            CollectVisibleTextExcludingIcons(child, parts);
+        }
+    }
+
+    private static bool IsIconElement(HtmlNode element)
+    {
+        if (element.Name.Equals("i", StringComparison.OrdinalIgnoreCase) ||
+            element.Name.Equals("svg", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var classAttr = element.GetAttributeValue("class", string.Empty);
+        if (string.IsNullOrWhiteSpace(classAttr))
+        {
+            return false;
+        }
+
+        return classAttr.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Any(token =>
+            token.Contains("material-icons", StringComparison.OrdinalIgnoreCase) ||
+            token.Contains("material-symbols", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("icon", StringComparison.OrdinalIgnoreCase) ||
+            token.StartsWith("fa-", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>从播放页提取当前视频的时长（JSON-LD / meta / 当前视频卡片 / 详情文案），不误取无关推荐卡片时长。</summary>
+    internal static string ExtractWatchDuration(HtmlDocument doc, string videoId, string infoText)
+    {
+        // 1) JSON-LD VideoObject duration（如 "PT12M34S" 或秒数）。
+        foreach (var script in doc.DocumentNode.SelectNodes("//script[@type='application/ld+json']")?.ToList() ?? [])
+        {
+            var json = script.InnerText ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                continue;
+            }
+
+            foreach (Match match in JsonLdDurationRegex.Matches(json))
+            {
+                var candidate = match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value;
+                var normalized = VideoDurationProber.NormalizeDurationText(candidate);
+                if (!string.IsNullOrWhiteSpace(normalized))
+                {
+                    return normalized;
+                }
+            }
+        }
+
+        // 2) <meta property="video:duration" / itemprop="duration" / name="duration">。
+        foreach (var meta in doc.DocumentNode.SelectNodes(
+                     "//meta[@property='video:duration' or @itemprop='duration' or @name='duration']")?.ToList() ?? [])
+        {
+            var normalized = VideoDurationProber.NormalizeDurationText(meta.GetAttributeValue("content", string.Empty));
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                return normalized;
+            }
+        }
+
+        // 3) 播放列表/合集栏中明确指向当前 videoId 的条目时长（避免误读其他推荐视频的时长）。
+        if (!string.IsNullOrWhiteSpace(videoId))
+        {
+            foreach (var durationNode in doc.DocumentNode.SelectNodes(
+                         "//*[contains(@class, 'card-mobile-duration') or contains(@class, 'video-duration')]")?.ToList() ?? [])
+            {
+                var normalized = VideoDurationProber.NormalizeDurationText(HtmlEntity.DeEntitize(durationNode.InnerText ?? string.Empty));
+                if (string.IsNullOrWhiteSpace(normalized))
+                {
+                    continue;
+                }
+
+                if (IsDurationNodeForCurrentVideo(durationNode, videoId))
+                {
+                    return normalized;
+                }
+            }
+        }
+
+        // 4) 详情文案中显式标注的时长。
+        var explicitMatch = ExplicitDurationLabelRegex.Match(infoText ?? string.Empty);
+        if (explicitMatch.Success)
+        {
+            var normalized = VideoDurationProber.NormalizeDurationText(explicitMatch.Groups[1].Value);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                return normalized;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static bool IsDurationNodeForCurrentVideo(HtmlNode durationNode, string videoId)
+    {
+        // 向上查找所属卡片容器（最多 5 层），确认该卡片指向当前 videoId。
+        var current = durationNode.ParentNode;
+        for (var depth = 0; depth < 5 && current is not null; depth++, current = current.ParentNode)
+        {
+            if (current.Name.Equals("body", StringComparison.OrdinalIgnoreCase) ||
+                current.Name.Equals("html", StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            if (TryExtractVideoId(current, ReadLinkValue(current), out var containerId))
+            {
+                return string.Equals(containerId, videoId, StringComparison.OrdinalIgnoreCase);
+            }
+
+            var links = current.SelectNodes(".//a[@href or @data-href or @data-url or @data-video-id or @data-id]")?.ToList() ?? [];
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var link in links)
+            {
+                if (TryExtractVideoId(link, ReadLinkValue(link), out var id))
+                {
+                    ids.Add(id);
+                }
+            }
+
+            if (ids.Count == 1)
+            {
+                return ids.Contains(videoId);
+            }
+
+            if (ids.Count > 1)
+            {
+                // 已越界到包含多个视频的列表容器，不再继续向上匹配。
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string ExtractCardDuration(HtmlNode card)
+    {
+        foreach (var node in card.SelectNodes(".//*[contains(@class, 'card-mobile-duration') or contains(@class, 'duration')]")?.ToList() ?? [])
+        {
+            var normalized = VideoDurationProber.NormalizeDurationText(HtmlEntity.DeEntitize(node.InnerText ?? string.Empty));
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                return normalized;
+            }
+        }
+
+        return string.Empty;
     }
 
     private static int? ParseQuality(string raw)

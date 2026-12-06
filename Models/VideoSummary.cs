@@ -13,6 +13,7 @@ public sealed class VideoSummary : INotifyPropertyChanged
     public required string Title { get; init; }
     public required string Url { get; init; }
     public string CoverUrl { get; set; } = string.Empty;
+    public string Duration { get; set; } = string.Empty;
 
     public ImageSource? CoverImage
     {

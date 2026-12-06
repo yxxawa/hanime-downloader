@@ -144,6 +144,10 @@ public partial class CloudflareWindow : Window
             manager.DeleteCookie(existing);
         }
 
+        // 等待 WebView2 异步删除落盘后再写入，避免同名 Cookie 删除与新增乱序竞争。
+        await manager.GetCookiesAsync(string.Empty).WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+
         foreach (var record in cookies.Where(record =>
                      !string.IsNullOrWhiteSpace(record.Name) &&
                      !string.IsNullOrWhiteSpace(record.Value) &&

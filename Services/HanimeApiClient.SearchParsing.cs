@@ -262,7 +262,8 @@ public sealed partial class HanimeApiClient
             VideoId = id,
             Title = title,
             Url = $"{_siteBase}/watch?v={id}",
-            CoverUrl = ExtractCoverUrl(coverNode)
+            CoverUrl = ExtractCoverUrl(coverNode),
+            Duration = ExtractCardDuration(node)
         });
     }
 

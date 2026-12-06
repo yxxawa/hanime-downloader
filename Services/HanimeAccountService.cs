@@ -7,9 +7,13 @@ namespace Hanime1Downloader.CSharp.Services;
 
 public sealed record HanimeAccountIdentity(string UserId, string UserName, string Email);
 
+/// <summary>仅在已通过 Cloudflare 验证且站点明确返回未登录页面或重定向到 /login 时抛出，避免误判为登录失效。</summary>
+public sealed class AccountSessionExpiredException(string message) : InvalidOperationException(message);
+
 public sealed class HanimeAccountService
 {
     private static readonly Regex UserIdRegex = new(@"/user/(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AccountEditLinkUserIdRegex = new(@"/user/(\d+)/edit\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex VideoIdRegex = new(@"(?:[?&](?:v|id|video[_-]?id|videoId)=|/(?:watch|video|videos)(?:/|=))(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex SkipPageMaxRegex = new(@"validateNumberInput\(this,\s*\d+,\s*(\d+)\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex PageQueryRegex = new(@"[?&]page=(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -26,145 +30,199 @@ public sealed class HanimeAccountService
         // Keep the siteHost parameter for compatibility; the browser owns the session origin.
     }
 
-    public async Task<HanimeAccountIdentity> EnsureLoggedInAsync(
-        string email,
-        string password,
-        CancellationToken cancellationToken = default)
+    /// <summary>读取当前浏览器会话已登录的账号身份；若首页被边缘缓存则回退使用需鉴权的资料编辑页或完整渲染页校验。</summary>
+    public async Task<HanimeAccountIdentity> EnsureSessionAccountAsync(
+        string? fallbackEmail = null,
+        CancellationToken cancellationToken = default,
+        string? knownUserId = null,
+        string? knownUserName = null)
     {
-        if (string.IsNullOrWhiteSpace(email))
+        var confirmedLoggedOut = false;
+        var homeProbe = await ProbeCurrentAccountAsync(cancellationToken);
+        var current = homeProbe.Identity;
+        confirmedLoggedOut |= homeProbe.ConfirmedLoggedOut;
+
+        if (current is null && !string.IsNullOrWhiteSpace(knownUserId))
         {
-            throw new InvalidOperationException("账号邮箱不能为空。");
+            var editProbe = await TryVerifySessionViaAccountEditPageAsync(knownUserId.Trim(), knownUserName, fallbackEmail, cancellationToken);
+            current = editProbe.Identity;
+            confirmedLoggedOut |= editProbe.ConfirmedLoggedOut;
         }
 
-        if (string.IsNullOrWhiteSpace(password))
+        if (current is null)
         {
-            var current = await GetCurrentAccountAsync(cancellationToken)
-                ?? throw new InvalidOperationException("账号登录状态已失效，请在设置中重新输入密码登录。");
-            return await ValidateAccountEmailAsync(current, email, requireEmailMatch: false, cancellationToken);
-        }
-
-        // 若浏览器当前已登录其他账号，先退出旧会话再执行新账号登录，避免被 guest 中间件重定向回旧账号。
-        var existingAccount = await GetCurrentAccountAsync(cancellationToken);
-        if (existingAccount is not null)
-        {
-            await LogoutCurrentSessionAsync(cancellationToken);
-        }
-
-        var loginPage = await GetHtmlAsync("login", cancellationToken);
-        var token = ExtractHiddenToken(loginPage.Html);
-        if (string.IsNullOrWhiteSpace(token))
-        {
-            throw new InvalidOperationException("登录页中未找到 _token，可能被 Cloudflare 拦截或原账号尚未完全退出。");
-        }
-
-        // 通过隔离的 HttpClient 提交登录凭据，避免明文账号密码注入 WebView2 页面 DOM/JS 上下文。
-        var postResult = await _browserWindow.PostFormDirectAsync(
-            "login",
-            new Dictionary<string, string>(StringComparer.Ordinal)
+            // 部分站点首页仅在完整渲染后由脚本填充用户信息，回退一次完整浏览器加载再确认。
+            var rendered = ValidateHtml(await _browserWindow.FetchHtmlAsync(string.Empty, cancellationToken));
+            current = ParseIdentity(rendered.Html);
+            if (current is null)
             {
-                ["_token"] = token,
-                ["email"] = email.Trim(),
-                ["password"] = password
-            },
-            token,
-            cancellationToken);
-
-        // 登录成功后站点会刷新 Session 与 CSRF，必须清空登录前的游客 Token。
-        Volatile.Write(ref _csrfToken, string.Empty);
-
-        if (postResult is null)
-        {
-            throw new InvalidOperationException("登录请求未能通过浏览器会话提交，请先完成站点验证后重试。");
+                confirmedLoggedOut |= IsConfirmedLoggedOutResponse(rendered);
+                AppLogger.Error("favorites-account",
+                    $"完整首页渲染仍未解析到已登录账号: status={rendered.Status}, url={rendered.Url}, htmlLen={rendered.Html?.Length ?? 0}, trigger={ExtractTriggerDiagnosticSnippet(rendered.Html)}");
+            }
         }
 
-        if (postResult.Challenge is { } loginChallenge)
+        if (current is null)
         {
-            throw CloudflareDetection.ConfirmedChallenge(new Uri(_siteBaseUri, "login").AbsoluteUri, loginChallenge);
+            if (confirmedLoggedOut)
+            {
+                throw new AccountSessionExpiredException("账号登录状态已失效，请在设置中重新登录绑定账号。");
+            }
+
+            throw new InvalidOperationException("暂时无法确认账号登录状态，请稍后重试或在设置中重新登录。");
         }
 
-        if (CloudflareDetection.IsBlockedResponse(postResult))
+        // 若当前页面未包含昵称节点，保留已记录的昵称，避免被纯数字 UserId 覆盖。
+        if (string.Equals(current.UserName, current.UserId, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(knownUserName) &&
+            !string.Equals(knownUserName.Trim(), current.UserId, StringComparison.OrdinalIgnoreCase))
         {
-            throw new CloudflareChallengeException("登录请求被 Cloudflare 拦截，请先完成站点验证。", new Uri(_siteBaseUri, "login").AbsoluteUri);
+            current = current with { UserName = knownUserName.Trim() };
         }
 
-        if (postResult.Status >= 400)
+        var email = !string.IsNullOrWhiteSpace(current.Email)
+            ? current.Email
+            : await TryFetchAccountEmailAsync(current.UserId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(email))
         {
-            throw new InvalidOperationException($"登录请求失败，HTTP {postResult.Status}。");
+            return current with { Email = email };
         }
 
-        var identity = await GetCurrentAccountAsync(cancellationToken);
-        if (identity is not null)
-        {
-            return await ValidateAccountEmailAsync(identity, email, requireEmailMatch: true, cancellationToken);
-        }
-
-        var message = ExtractFormError(postResult.Html);
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            message = ExtractFormError(loginPage.Html);
-        }
-        throw new InvalidOperationException(string.IsNullOrWhiteSpace(message)
-            ? "账号或密码错误，未能确认登录状态。"
-            : message);
+        return string.IsNullOrWhiteSpace(fallbackEmail) ? current : current with { Email = fallbackEmail.Trim() };
     }
 
-    private async Task LogoutCurrentSessionAsync(CancellationToken cancellationToken)
+    private async Task<(HanimeAccountIdentity? Identity, bool ConfirmedLoggedOut)> TryVerifySessionViaAccountEditPageAsync(
+        string knownUserId,
+        string? knownUserName,
+        string? fallbackEmail,
+        CancellationToken cancellationToken)
     {
+        // /user/{id}/likes 在部分站点是公开页面，无法证明已登录；
+        // /user/{id}/edit 仅本人登录后可访问，未登录会重定向到 /login。
+        var editPage = await GetHtmlAsync($"user/{knownUserId}/edit", cancellationToken);
+        if (Uri.TryCreate(editPage.Url, UriKind.Absolute, out var finalUri) &&
+            finalUri.AbsolutePath.TrimEnd('/').Equals("/login", StringComparison.OrdinalIgnoreCase))
+        {
+            AppLogger.Error("favorites-account",
+                $"通过资料页校验登录态被重定向到登录页: status={editPage.Status}, url={editPage.Url}");
+            return (null, true);
+        }
+
+        if (editPage.Status < 200 || editPage.Status >= 300)
+        {
+            AppLogger.Error("favorites-account",
+                $"通过资料页校验登录态返回异常状态: status={editPage.Status}, url={editPage.Url}");
+            return (null, false);
+        }
+
+        var doc = new HtmlDocument();
+        doc.LoadHtml(editPage.Html);
+        var email = doc.DocumentNode.SelectSingleNode("//input[@name='email']")?.GetAttributeValue("value", string.Empty)?.Trim() ?? string.Empty;
+        var parsed = ParseIdentity(editPage.Html);
+        if (parsed is not null)
+        {
+            return (string.IsNullOrWhiteSpace(email) ? parsed : parsed with { Email = email }, false);
+        }
+
+        var isGuestTrigger = HasGuestLoginTrigger(doc);
+        if (!string.IsNullOrWhiteSpace(email) && !isGuestTrigger)
+        {
+            var effectiveName = string.IsNullOrWhiteSpace(knownUserName) ? knownUserId : knownUserName.Trim();
+            return (new HanimeAccountIdentity(knownUserId, effectiveName, email), false);
+        }
+
+        AppLogger.Error("favorites-account",
+            $"资料页未解析到已登录账号（当前浏览器可能未登录）: status={editPage.Status}, url={editPage.Url}, title={editPage.Title}, htmlLen={editPage.Html?.Length ?? 0}, trigger={ExtractTriggerDiagnosticSnippet(editPage.Html)}");
+        return (null, isGuestTrigger);
+    }
+
+    /// <summary>尝试从账号资料页读取邮箱；读取失败时不阻断绑定流程。</summary>
+    public async Task<string> TryFetchAccountEmailAsync(string userId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return string.Empty;
+        }
+
         try
         {
-            var home = await GetHtmlAsync(string.Empty, cancellationToken);
-            var logoutToken = ExtractHiddenToken(home.Html);
-            if (!string.IsNullOrWhiteSpace(logoutToken))
+            var accountPage = await GetHtmlAsync($"user/{userId}/edit", cancellationToken);
+            var doc = new HtmlDocument();
+            doc.LoadHtml(accountPage.Html);
+            var email = doc.DocumentNode.SelectSingleNode("//input[@name='email']")?.GetAttributeValue("value", string.Empty)?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(email))
             {
-                await PostWithRecoveryAsync(
-                    "logout",
-                    new Dictionary<string, string>(StringComparer.Ordinal) { ["_token"] = logoutToken },
-                    logoutToken,
-                    cancellationToken);
+                AppLogger.Error("favorites-account",
+                    $"资料页未找到邮箱输入框: status={accountPage.Status}, url={accountPage.Url}, htmlLen={accountPage.Html?.Length ?? 0}");
             }
+            return email;
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch
+        catch (CloudflareChallengeException)
         {
-            // 退出请求失败时继续清理非 cf_clearance 的认证 Cookie。
+            throw;
         }
-
-        Volatile.Write(ref _csrfToken, string.Empty);
-        await _browserWindow.ClearAuthCookiesKeepClearanceAsync(cancellationToken);
-    }
-
-    private async Task<HanimeAccountIdentity> ValidateAccountEmailAsync(
-        HanimeAccountIdentity identity,
-        string expectedEmail,
-        bool requireEmailMatch,
-        CancellationToken cancellationToken)
-    {
-        var accountPage = await GetHtmlAsync($"user/{identity.UserId}/edit", cancellationToken);
-        var doc = new HtmlDocument();
-        doc.LoadHtml(accountPage.Html);
-        var actualEmail = doc.DocumentNode.SelectSingleNode("//input[@name='email']")?.GetAttributeValue("value", string.Empty)?.Trim() ?? string.Empty;
-        if (!string.IsNullOrWhiteSpace(actualEmail) &&
-            !actualEmail.Equals(expectedEmail.Trim(), StringComparison.OrdinalIgnoreCase))
+        catch (Exception ex)
         {
-            if (requireEmailMatch)
-            {
-                throw new InvalidOperationException("当前登录账号与输入邮箱不一致，请核对账号和密码后重试。");
-            }
-
-            AppLogger.Info("favorites-account", "账号邮箱已按站点实际登录态校正。");
-            return identity with { Email = actualEmail };
+            AppLogger.Info("favorites-account", $"读取账号邮箱跳过: {ex.Message}");
+            return string.Empty;
         }
-
-        return string.IsNullOrWhiteSpace(actualEmail) ? identity : identity with { Email = actualEmail };
     }
 
     public async Task<HanimeAccountIdentity?> GetCurrentAccountAsync(CancellationToken cancellationToken = default)
     {
+        var probe = await ProbeCurrentAccountAsync(cancellationToken);
+        return probe.Identity;
+    }
+
+    private async Task<(HanimeAccountIdentity? Identity, bool ConfirmedLoggedOut)> ProbeCurrentAccountAsync(CancellationToken cancellationToken)
+    {
         var home = await GetHtmlAsync(string.Empty, cancellationToken);
-        return ParseIdentity(home.Html);
+        var identity = ParseIdentity(home.Html);
+        if (identity is null)
+        {
+            AppLogger.Error("favorites-account",
+                $"首页未解析到已登录账号: status={home.Status}, url={home.Url}, title={home.Title}, htmlLen={home.Html?.Length ?? 0}, trigger={ExtractTriggerDiagnosticSnippet(home.Html)}");
+            return (null, IsConfirmedLoggedOutResponse(home));
+        }
+
+        return (identity, false);
+    }
+
+    private static bool IsConfirmedLoggedOutResponse(BrowserFetchResult response)
+    {
+        if (response.Challenge is not null || CloudflareDetection.IsBlockedResponse(response))
+        {
+            return false;
+        }
+
+        if (Uri.TryCreate(response.Url, UriKind.Absolute, out var uri) &&
+            uri.AbsolutePath.TrimEnd('/').Equals("/login", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (response.Status is < 200 or >= 300 || string.IsNullOrWhiteSpace(response.Html))
+        {
+            return false;
+        }
+
+        var doc = new HtmlDocument();
+        doc.LoadHtml(response.Html);
+        return HasGuestLoginTrigger(doc);
+    }
+
+    private static string ExtractTriggerDiagnosticSnippet(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return "(empty)";
+        var idx = html.IndexOf("user-modal-trigger", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return "(not-found)";
+        var start = Math.Max(0, idx - 60);
+        var len = Math.Min(html.Length - start, 220);
+        return html.Substring(start, len).Replace('\r', ' ').Replace('\n', ' ');
     }
 
     public async Task<IReadOnlyList<VideoSummary>> FetchFavoriteVideosAsync(
@@ -184,9 +242,9 @@ public sealed class HanimeAccountService
             cancellationToken.ThrowIfCancellationRequested();
             var response = await GetHtmlAsync($"user/{userId}/likes?page={page}", cancellationToken);
             if (Uri.TryCreate(response.Url, UriKind.Absolute, out var likesFinalUri) &&
-                likesFinalUri.AbsolutePath.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+                likesFinalUri.AbsolutePath.TrimEnd('/').Equals("/login", StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException("账号登录状态已失效，请重新绑定账号。");
+                throw new AccountSessionExpiredException("账号登录状态已失效，请在设置中重新登录绑定账号。");
             }
 
             if (response.Status >= 400)
@@ -270,10 +328,10 @@ public sealed class HanimeAccountService
             }
 
             if (Uri.TryCreate(result.Url, UriKind.Absolute, out var finalUri) &&
-                finalUri.AbsolutePath.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+                finalUri.AbsolutePath.TrimEnd('/').Equals("/login", StringComparison.OrdinalIgnoreCase))
             {
                 Volatile.Write(ref _csrfToken, string.Empty);
-                throw new InvalidOperationException("账号登录状态已失效，请重新绑定账号。");
+                throw new AccountSessionExpiredException("账号登录状态已失效，请在设置中重新登录绑定账号。");
             }
 
             if (result.Status >= 200 && result.Status < 300)
@@ -293,6 +351,24 @@ public sealed class HanimeAccountService
             if (result.Status is 401 or 419)
             {
                 Volatile.Write(ref _csrfToken, string.Empty);
+            }
+
+            if (result.Status == 401 || result.Status >= 500)
+            {
+                Volatile.Write(ref _csrfToken, string.Empty);
+                var bodyPreview = FormatDiagnosticPreview(result.Html);
+                AppLogger.Error("favorites-account",
+                    $"收藏接口返回异常状态: video={videoId}, favorite={shouldBeFavorite}, status={result.Status}, url={result.Url}, body={bodyPreview}");
+                var probe = await ProbeCurrentAccountAsync(cancellationToken);
+                if (probe.Identity is null && probe.ConfirmedLoggedOut)
+                {
+                    throw new AccountSessionExpiredException("账号登录状态已失效，请在设置中重新登录绑定账号。");
+                }
+            }
+            else
+            {
+                AppLogger.Error("favorites-account",
+                    $"收藏接口返回非成功状态: video={videoId}, favorite={shouldBeFavorite}, status={result.Status}, url={result.Url}, body={FormatDiagnosticPreview(result.Html)}");
             }
 
             throw new InvalidOperationException($"收藏接口请求失败，HTTP {result.Status}。");
@@ -433,12 +509,22 @@ public sealed class HanimeAccountService
             var coverNode = wrapper.SelectSingleNode(".//img[@src or @data-src or @data-original or @data-lazy-src]")
                 ?? linkNode?.SelectSingleNode(".//img[@src or @data-src or @data-original or @data-lazy-src]");
             var title = ExtractTitle(wrapper, videoId);
+            var duration = string.Empty;
+            foreach (var durationNode in wrapper.SelectNodes(".//*[contains(@class, 'card-mobile-duration') or contains(@class, 'duration')]")?.ToList() ?? [])
+            {
+                duration = VideoDurationProber.NormalizeDurationText(HtmlEntity.DeEntitize(durationNode.InnerText ?? string.Empty));
+                if (!string.IsNullOrWhiteSpace(duration))
+                {
+                    break;
+                }
+            }
             videos.Add(new VideoSummary
             {
                 VideoId = videoId,
                 Title = title,
                 Url = $"{_siteBase}/watch?v={videoId}",
-                CoverUrl = ExtractCoverUrl(coverNode)
+                CoverUrl = ExtractCoverUrl(coverNode),
+                Duration = duration
             });
         }
 
@@ -555,35 +641,126 @@ public sealed class HanimeAccountService
         return doc.DocumentNode.SelectSingleNode("//meta[@name='csrf-token']")?.GetAttributeValue("content", string.Empty)?.Trim() ?? string.Empty;
     }
 
+    private static string FormatDiagnosticPreview(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "(empty)";
+        var compact = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return compact.Length <= 200 ? compact : compact[..200] + "...";
+    }
+
+    private static bool HasGuestLoginTrigger(HtmlDocument doc)
+    {
+        var triggers = doc.DocumentNode.SelectNodes("//*[@id='user-modal-trigger']")?.ToList();
+        if (triggers is null || triggers.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var trigger in triggers)
+        {
+            var href = trigger.GetAttributeValue("href", string.Empty);
+            if (UserIdRegex.IsMatch(href))
+            {
+                return false;
+            }
+
+            var nestedHref = trigger.SelectSingleNode(".//a[@href]")?.GetAttributeValue("href", string.Empty) ?? string.Empty;
+            if (UserIdRegex.IsMatch(nestedHref))
+            {
+                return false;
+            }
+        }
+
+        return triggers.Any(trigger =>
+        {
+            var href = trigger.GetAttributeValue("href", string.Empty);
+            var nestedHref = trigger.SelectSingleNode(".//a[@href]")?.GetAttributeValue("href", string.Empty) ?? string.Empty;
+            return IsLoginHref(href) || IsLoginHref(nestedHref);
+        });
+    }
+
+    private static bool IsLoginHref(string? href)
+    {
+        if (string.IsNullOrWhiteSpace(href)) return false;
+        var trimmed = href.Trim();
+        if (trimmed.Equals("/login", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("/login", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+               uri.AbsolutePath.TrimEnd('/').Equals("/login", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static HanimeAccountIdentity? ParseIdentity(string html)
     {
-        var doc = new HtmlDocument();
-        doc.LoadHtml(html);
-        var trigger = doc.DocumentNode.SelectSingleNode("//*[@id='user-modal-trigger']");
-        var match = UserIdRegex.Match(trigger?.GetAttributeValue("href", string.Empty) ?? string.Empty);
-        if (!match.Success)
+        if (string.IsNullOrWhiteSpace(html))
         {
             return null;
         }
 
-        var userName = ToDisplayText(doc.DocumentNode.SelectSingleNode("//*[@id='user-modal-name']")?.InnerText);
-        return new HanimeAccountIdentity(match.Groups[1].Value, string.IsNullOrWhiteSpace(userName) ? match.Groups[1].Value : userName, string.Empty);
-    }
-
-    private static string ExtractFormError(string html)
-    {
         var doc = new HtmlDocument();
         doc.LoadHtml(html);
-        foreach (var selector in new[] { "//*[contains(@class,'alert-danger')]", "//*[contains(@class,'invalid-feedback')]", "//*[contains(@class,'text-danger')]", "//*[contains(@class,'help-block')]", "//*[contains(@class,'error-message')]" })
+        string? userId = null;
+        var sawGuestLoginTrigger = false;
+
+        // 优先检查所有 #user-modal-trigger 节点（桌面端/移动端布局可能存在多个或外层包裹链接）。
+        foreach (var trigger in doc.DocumentNode.SelectNodes("//*[@id='user-modal-trigger']")?.ToList() ?? [])
         {
-            var text = ToDisplayText(doc.DocumentNode.SelectSingleNode(selector)?.InnerText);
-            if (!string.IsNullOrWhiteSpace(text))
+            var href = trigger.GetAttributeValue("href", string.Empty);
+            var match = UserIdRegex.Match(href);
+            if (match.Success)
             {
-                return text;
+                userId = match.Groups[1].Value;
+                break;
+            }
+
+            var nestedHref = trigger.SelectSingleNode(".//a[@href]")?.GetAttributeValue("href", string.Empty) ?? string.Empty;
+            var nestedMatch = UserIdRegex.Match(nestedHref);
+            if (nestedMatch.Success)
+            {
+                userId = nestedMatch.Groups[1].Value;
+                break;
+            }
+
+            if (IsLoginHref(href) || IsLoginHref(nestedHref))
+            {
+                sawGuestLoginTrigger = true;
             }
         }
 
-        return string.Empty;
+        // 站点导航栏已明确显示未登录（href="/login"）时，绝不回退匹配正文里的公开用户链接。
+        if (string.IsNullOrWhiteSpace(userId) && sawGuestLoginTrigger)
+        {
+            return null;
+        }
+
+        // 回退：仅匹配本人登录后可见的 /user/{id}/edit 链接（不匹配公开页也有的 /likes 或 /playlists）。
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            foreach (var link in doc.DocumentNode.SelectNodes("//a[@href]")?.ToList() ?? [])
+            {
+                var href = link.GetAttributeValue("href", string.Empty);
+                var match = AccountEditLinkUserIdRegex.Match(href);
+                if (match.Success)
+                {
+                    userId = match.Groups[1].Value;
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return null;
+        }
+
+        var userName = doc.DocumentNode.SelectNodes("//*[@id='user-modal-name']")
+            ?.Select(node => ToDisplayText(node.InnerText))
+            .FirstOrDefault(text => !string.IsNullOrWhiteSpace(text))
+            ?? string.Empty;
+        return new HanimeAccountIdentity(userId, string.IsNullOrWhiteSpace(userName) ? userId : userName, string.Empty);
     }
 
     private static int ParseMaxPage(string html)

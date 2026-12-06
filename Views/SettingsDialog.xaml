@@ -422,22 +422,12 @@
                                 <Grid x:Name="BoundAccountPanel" Visibility="Collapsed">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                     <TextBlock x:Name="AccountStatusText" TextWrapping="Wrap" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{DynamicResource ThemeTextPrimaryBrush}"/>
-                                    <Button x:Name="EditAccountButton" Grid.Column="1" Content="更换账号…" Click="EditAccount_OnClick" Margin="10,0,0,0" Style="{StaticResource SettingsButtonStyle}"/>
+                                    <Button x:Name="EditAccountButton" Grid.Column="1" Content="重新登录 / 更换…" Click="EditAccount_OnClick" Margin="10,0,0,0" Style="{StaticResource SettingsButtonStyle}"/>
                                 </Grid>
-                                <Grid x:Name="AccountForm" Visibility="Collapsed" Margin="0,4,0,0">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                                    <Label Content="邮箱" Target="{Binding ElementName=AccountEmailBox}" Style="{StaticResource FieldLabel}"/>
-                                    <TextBox x:Name="AccountEmailBox" Grid.Column="1" MinHeight="32" Margin="0,0,0,10" Padding="10,0" VerticalContentAlignment="Center"
-                                             Tag="输入账号邮箱" TextChanged="AccountCredential_OnChanged"/>
-                                    <Label Grid.Row="1" Content="密码" Target="{Binding ElementName=AccountPasswordBox}" Style="{StaticResource FieldLabel}"/>
-                                    <PasswordBox x:Name="AccountPasswordBox" Grid.Row="1" Grid.Column="1" MinHeight="32" Margin="0,0,0,10" Padding="10,0" VerticalContentAlignment="Center"
-                                                 PasswordChanged="AccountCredential_OnChanged" PreviewKeyDown="AccountPasswordBox_OnPreviewKeyDown"/>
-                                    <WrapPanel Grid.Row="2" Grid.Column="1">
-                                        <Button x:Name="BindAccountButton" Content="绑定账号" Click="BindAccountButton_OnClick" Style="{StaticResource PrimarySettingsButton}"/>
-                                        <Button x:Name="CancelAccountEditButton" Content="取消更换" Margin="8,0,0,0" Click="CancelAccountEdit_OnClick" Style="{StaticResource SettingsButtonStyle}"/>
-                                    </WrapPanel>
-                                </Grid>
+                                <StackPanel x:Name="UnboundAccountPanel" Visibility="Collapsed" Margin="0,2,0,0">
+                                    <TextBlock Text="将打开内置浏览器进入站点登录页，勾选「我是人类」并登录后自动完成绑定。" Style="{StaticResource HelpText}"/>
+                                    <Button x:Name="BindAccountButton" Content="登录并绑定账号" Margin="0,10,0,0" HorizontalAlignment="Left" Click="BindAccountButton_OnClick" Style="{StaticResource PrimarySettingsButton}"/>
+                                </StackPanel>
                                 <TextBlock x:Name="AccountFeedbackText" Margin="0,8,0,0" Style="{StaticResource HelpText}" Visibility="Collapsed"/>
                             </StackPanel>
                         </GroupBox>

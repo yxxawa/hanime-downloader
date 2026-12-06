@@ -25,6 +25,7 @@ namespace Hanime1Downloader.CSharp;
 
 public partial class MainWindow
 {
+    private CancellationTokenSource? _durationProbeCts;
 
     private async void TitleText_OnMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
@@ -100,15 +101,40 @@ public partial class MainWindow
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(details.Duration) && !string.IsNullOrWhiteSpace(summary.Duration))
+            {
+                details.Duration = summary.Duration;
+            }
+
             ApplyVideoDetails(details);
-            if (!string.IsNullOrWhiteSpace(details.CoverUrl))
+            if (string.IsNullOrWhiteSpace(details.Duration) &&
+                details.Sources.Count > 0 &&
+                _settings.VideoDetailsVisibility.Duration)
+            {
+                _ = ProbeDurationForCurrentDetailsAsync(details);
+            }
+            if (!string.IsNullOrWhiteSpace(details.CoverUrl) || !string.IsNullOrWhiteSpace(details.Duration))
             {
                 var matched = _favoriteFolders.Values.SelectMany(f => f)
                     .FirstOrDefault(s => string.Equals(s.VideoId, details.VideoId, StringComparison.OrdinalIgnoreCase));
-                if (matched is not null && string.IsNullOrWhiteSpace(matched.CoverUrl))
+                if (matched is not null)
                 {
-                    matched.CoverUrl = details.CoverUrl;
-                    _ = PrimeThumbnailAsync(matched);
+                    var updated = false;
+                    if (!string.IsNullOrWhiteSpace(details.CoverUrl) && string.IsNullOrWhiteSpace(matched.CoverUrl))
+                    {
+                        matched.CoverUrl = details.CoverUrl;
+                        _ = PrimeThumbnailAsync(matched);
+                        updated = true;
+                    }
+                    if (!string.IsNullOrWhiteSpace(details.Duration) && string.IsNullOrWhiteSpace(matched.Duration))
+                    {
+                        matched.Duration = details.Duration;
+                        updated = true;
+                    }
+                    if (updated && IsAccountFavoritesMode)
+                    {
+                        TrySaveAccountFavoritesCache("favorites-account", "更新账号收藏夹缓存失败");
+                    }
                 }
             }
             StatusText.Text = $"已读取 {details.VideoId} 的详情。";
@@ -195,7 +221,68 @@ public partial class MainWindow
         Interlocked.Increment(ref _detailsRequestVersion);
         _detailsLoadCancellationTokenSource?.Cancel();
         _detailsLoadCancellationTokenSource = null;
+        _durationProbeCts?.Cancel();
+        _durationProbeCts?.Dispose();
+        _durationProbeCts = null;
         _isLoadingDetails = false;
+    }
+
+    /// <summary>当详情页 HTML 与卡片均未提供时长时，后台通过轻量媒体头（HLS 清单或 MP4 moov/mvhd）补全时长。</summary>
+    private async Task ProbeDurationForCurrentDetailsAsync(VideoDetails details)
+    {
+        var httpClient = _httpClient;
+        if (_isWindowClosing || httpClient is null || details.Sources.Count == 0)
+        {
+            return;
+        }
+
+        _durationProbeCts?.Cancel();
+        _durationProbeCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _durationProbeCts = cts;
+        var videoId = details.VideoId;
+        var sources = details.Sources.ToList();
+        var referer = details.Url;
+
+        try
+        {
+            var probed = await VideoDurationProber.ProbeDurationAsync(httpClient, sources, referer, cts.Token);
+            if (string.IsNullOrWhiteSpace(probed) || _isWindowClosing || cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            details.Duration = probed;
+            var matchedFavorite = _favoriteFolders.Values.SelectMany(f => f)
+                .FirstOrDefault(s => string.Equals(s.VideoId, videoId, StringComparison.OrdinalIgnoreCase));
+            if (matchedFavorite is not null && string.IsNullOrWhiteSpace(matchedFavorite.Duration))
+            {
+                matchedFavorite.Duration = probed;
+                if (IsAccountFavoritesMode)
+                {
+                    TrySaveAccountFavoritesCache("favorites-account", "更新账号收藏夹时长缓存失败");
+                }
+            }
+            if (string.Equals(_currentDetailsVideoId, videoId, StringComparison.OrdinalIgnoreCase))
+            {
+                DurationText.Text = SimplifiedChineseConverter.ToSimplified(probed);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            LogInfo("details", $"探测视频时长跳过 ({videoId}): {ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_durationProbeCts, cts))
+            {
+                _durationProbeCts = null;
+            }
+            cts.Dispose();
+        }
     }
 
     private void ResetDetailsView(string titleText = "请选择左侧视频查看详情。")
@@ -259,6 +346,28 @@ public partial class MainWindow
         {
             StatusText.Text = "读取详情失败。";
             return;
+        }
+
+        if (string.IsNullOrWhiteSpace(details.Duration) && !string.IsNullOrWhiteSpace(summary.Duration))
+        {
+            details.Duration = summary.Duration;
+        }
+
+        if (string.IsNullOrWhiteSpace(details.Duration) &&
+            details.Sources.Count > 0 &&
+            _settings.VideoDetailsVisibility.Duration &&
+            _httpClient is not null)
+        {
+            using var probeCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            var probed = await VideoDurationProber.ProbeDurationAsync(_httpClient, details.Sources, details.Url, probeCts.Token);
+            if (!string.IsNullOrWhiteSpace(probed))
+            {
+                details.Duration = probed;
+                if (string.Equals(_currentDetailsVideoId, details.VideoId, StringComparison.OrdinalIgnoreCase))
+                {
+                    DurationText.Text = SimplifiedChineseConverter.ToSimplified(probed);
+                }
+            }
         }
 
         var titleText = SimplifiedChineseConverter.ToSimplified(details.Title);

@@ -472,7 +472,7 @@ public partial class MainWindow
 
         if (IsAccountFavoritesMode)
         {
-            _favoriteFolders[AccountFavoritesFolder] = [];
+            LoadAccountFavoritesCache();
             return;
         }
 
@@ -555,7 +555,8 @@ public partial class MainWindow
                 VideoId = videoId,
                 Title = SimplifiedChineseConverter.ToSimplified(title),
                 Url = string.IsNullOrWhiteSpace(url) ? $"https://{_settings.SiteHost}/watch?v={videoId}" : url,
-                CoverUrl = ReadJsonString(item, "cover_url", "coverUrl", "CoverUrl")
+                CoverUrl = ReadJsonString(item, "cover_url", "coverUrl", "CoverUrl"),
+                Duration = ReadJsonString(item, "duration", "Duration")
             });
         }
 
@@ -570,7 +571,8 @@ public partial class MainWindow
                 VideoId = video.VideoId,
                 Title = video.Title,
                 Url = video.Url,
-                CoverUrl = video.CoverUrl
+                CoverUrl = video.CoverUrl,
+                Duration = video.Duration
             })
             .ToList();
     }

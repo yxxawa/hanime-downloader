@@ -335,6 +335,13 @@ public partial class MainWindow
         return WaitForSharedVerificationAsync(reason, cancellationToken, challenge?.RequestUrl ?? fallbackRequestUrl, challenge?.Observation);
     }
 
+    /// <summary>账号 POST / 认证接口遇到 Cloudflare 时以站点首页作为恢复探测目标，避免 GET /like 返回 405 或 /login 重定向。</summary>
+    private Task<bool> EnsureVerifiedSessionAtSiteRootAsync(string reason, CancellationToken cancellationToken = default, Exception? failure = null)
+    {
+        var challenge = failure as CloudflareChallengeException;
+        return WaitForSharedVerificationAsync(reason, cancellationToken, requestUrl: null, observation: challenge?.Observation);
+    }
+
     private async Task<bool> WaitForSharedVerificationAsync(string reason, CancellationToken cancellationToken, string? requestUrl,
         CloudflareChallengeObservation? observation, bool activateExisting = false, bool forceRefresh = false)
     {
@@ -367,6 +374,56 @@ public partial class MainWindow
         }
     }
 
+    /// <summary>若当前存在挂在主窗口上的模态弹窗（如设置窗），临时将内置浏览器挂到该弹窗之上以允许交互，结束后恢复。</summary>
+    private async Task<T> RunWithTemporaryModalOwnerAsync<T>(CloudflareWindow browser, Func<Task<T>> action)
+    {
+        var previousOwner = browser.Owner;
+        Window? temporaryModalOwner = null;
+        CancelEventHandler? modalClosingHandler = null;
+        void RestoreBrowserOwner()
+        {
+            if (temporaryModalOwner is not null && modalClosingHandler is not null)
+            {
+                temporaryModalOwner.Closing -= modalClosingHandler;
+                modalClosingHandler = null;
+            }
+            if (temporaryModalOwner is not null && ReferenceEquals(browser.Owner, temporaryModalOwner))
+            {
+                try { browser.Owner = previousOwner; } catch { }
+            }
+            temporaryModalOwner = null;
+        }
+
+        var modalOwner = Application.Current?.Windows.OfType<Window>()
+            .LastOrDefault(w => w != this && w != browser && w.IsLoaded && w.IsVisible && ReferenceEquals(w.Owner, this));
+        if (modalOwner is not null)
+        {
+            temporaryModalOwner = modalOwner;
+            modalClosingHandler = (_, _) => RestoreBrowserOwner();
+            modalOwner.Closing += modalClosingHandler;
+            try { browser.Owner = modalOwner; } catch { RestoreBrowserOwner(); }
+        }
+
+        try
+        {
+            return await action();
+        }
+        finally
+        {
+            RestoreBrowserOwner();
+        }
+    }
+
+    private Task<HanimeAccountIdentity?> RunBrowserAccountLoginAsync(
+        CloudflareWindow browser,
+        bool switchAccount,
+        CancellationToken cancellationToken)
+    {
+        return RunWithTemporaryModalOwnerAsync(
+            browser,
+            () => browser.LoginAccountAsync(switchAccount, cancellationToken, StopBackgroundSessionWorkAsync));
+    }
+
     private async Task RunSharedVerificationAsync(SessionVerification verification, string reason, string? requestUrl,
         CloudflareChallengeObservation? observation, bool forceRefresh)
     {
@@ -377,10 +434,12 @@ public partial class MainWindow
             var browser = GetSessionWindow();
             StatusText.Text = $"{reason} 请在弹出的窗口中完成验证。";
             LogInfo("cloudflare", $"[{operationId}] {reason}");
-            var verified = await browser.VerifyAsync(forceRefresh, token, showImmediately: true,
-                confirmRecoveryAsync: ct => verification.Requests.ConfirmAsync(browser.ProbeVerificationRequestAsync, ct),
-                isRecoveryConfirmed: () => verification.Requests.IsConfirmed, requestUrl: requestUrl, observation: observation,
-                prepareBrowserAsync: StopBackgroundSessionWorkAsync);
+            var verified = await RunWithTemporaryModalOwnerAsync(
+                browser,
+                () => browser.VerifyAsync(forceRefresh, token, showImmediately: true,
+                    confirmRecoveryAsync: ct => verification.Requests.ConfirmAsync(browser.ProbeVerificationRequestAsync, ct),
+                    isRecoveryConfirmed: () => verification.Requests.IsConfirmed, requestUrl: requestUrl, observation: observation,
+                    prepareBrowserAsync: StopBackgroundSessionWorkAsync));
             token.ThrowIfCancellationRequested();
 
             if (!verified || browser.Cookies.Count == 0 || string.IsNullOrWhiteSpace(browser.CookieHeader) ||

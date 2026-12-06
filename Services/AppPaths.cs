@@ -28,14 +28,34 @@ public static class AppPaths
 
     public static string CookieCacheFile(string? siteHost)
     {
-        var host = string.IsNullOrWhiteSpace(siteHost) ? "default" : siteHost.Trim().ToLowerInvariant();
-        var invalidChars = Path.GetInvalidFileNameChars();
-        var sanitized = new string(host.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
-        if (string.IsNullOrWhiteSpace(sanitized) || sanitized is "." or "..")
+        return Path.Combine(DataDirectory, $"cookies.{SanitizeFileToken(siteHost, "default")}.json");
+    }
+
+    public static string? AccountFavoritesCacheFile(string? siteHost, string? userId)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
         {
-            sanitized = "default";
+            return null;
         }
-        return Path.Combine(DataDirectory, $"cookies.{sanitized}.json");
+
+        var hostToken = SanitizeFileToken(siteHost, "default");
+        var userToken = SanitizeFileToken(userId, string.Empty);
+        return string.IsNullOrWhiteSpace(userToken)
+            ? null
+            : Path.Combine(DataDirectory, $"account_favorites.{hostToken}.{userToken}.json");
+    }
+
+    private static string SanitizeFileToken(string? raw, string fallback)
+    {
+        var value = string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var invalidChars = Path.GetInvalidFileNameChars();
+        var sanitized = new string(value.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray()).Trim('.', ' ');
+        return string.IsNullOrWhiteSpace(sanitized) || sanitized is "." or ".." ? fallback : sanitized;
     }
 
     private static string ResolveDataDirectory()

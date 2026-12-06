@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
@@ -13,6 +14,164 @@ namespace Hanime1Downloader.CSharp.Views;
 
 public partial class CloudflareWindow
 {
+    private static readonly Regex LoginUserIdRegex = new(@"/user/(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private bool _isAccountLoginMode;
+    private HanimeAccountIdentity? _detectedLoginIdentity;
+
+    /// <summary>打开内置浏览器进入站点登录页，由用户本人完成人机验证与登录；检测到登录态后自动收窗并返回账号身份。</summary>
+    public async Task<HanimeAccountIdentity?> LoginAccountAsync(
+        bool switchAccount,
+        CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task>? prepareBrowserAsync = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _verificationCancellation?.Cancel();
+        _verificationCompletionSource?.TrySetResult(false);
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _verificationCompletionSource = completion;
+        using var verificationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _verificationCancellation = verificationCancellation;
+        var token = verificationCancellation.Token;
+        _isAccountLoginMode = true;
+        _detectedLoginIdentity = null;
+        _confirmRecoveryAsync = null;
+        _isRecoveryConfirmed = () => _detectedLoginIdentity is not null;
+        _nextRecoveryCheckAt = DateTime.MinValue;
+        _autoCompleteWhenReady = false;
+        Title = "账号登录与绑定";
+        FinishButton.Content = "登录完成";
+        FinishButton.IsEnabled = false;
+        void CancelLoginUi()
+        {
+            if (!ReferenceEquals(_verificationCompletionSource, completion) || completion.Task.IsCompleted) return;
+            _pollTimer.Stop();
+            _autoCompleteWhenReady = false;
+            completion.TrySetResult(false);
+            if (!_disposed) Hide();
+        }
+        using var registration = token.Register(() =>
+        {
+            if (Dispatcher.CheckAccess())
+                CancelLoginUi();
+            else
+                Dispatcher.BeginInvoke(new Action(CancelLoginUi));
+        });
+        IReadOnlyList<BrowserCookieRecord>? cookiesBeforeSwitch = null;
+        var clearedForSwitch = false;
+        var completed = false;
+        try
+        {
+            ShowVerificationWindow("正在打开登录页面，请在页面中完成人机验证并登录…", width: 580, height: 640);
+            if (prepareBrowserAsync is not null) await prepareBrowserAsync(token).WaitAsync(token);
+            await EnsureInitializedAsync().WaitAsync(token);
+            token.ThrowIfCancellationRequested();
+            if (completion.Task.IsCompleted) return null;
+            if (Browser.CoreWebView2 is null)
+            {
+                if (completion.TrySetResult(false) && !_disposed) Hide();
+                return null;
+            }
+
+            if (switchAccount)
+            {
+                cookiesBeforeSwitch = await _cookieBridge.ExportCookiesAsync(Browser.CoreWebView2.CookieManager).WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                await ClearAuthCookiesKeepClearanceAsync(token);
+                clearedForSwitch = true;
+                token.ThrowIfCancellationRequested();
+            }
+
+            FinishButton.IsEnabled = true;
+            StatusText.Text = "请在下方登录账号（建议勾选保持登录）并完成人机验证；登录成功后将自动完成绑定。";
+            var loginTarget = new Uri(SessionBaseUri, "login");
+            _confirmRecoveryAsync = TryDetectLoggedInAccountAsync;
+            _navigationPending = true;
+            _readyDocumentNavigationId = null;
+            _autoCompleteWhenReady = true;
+            Browser.CoreWebView2.Navigate(loginTarget.AbsoluteUri);
+            _pollTimer.Start();
+            completed = await completion.Task;
+            return completed ? _detectedLoginIdentity : null;
+        }
+        catch
+        {
+            if (ReferenceEquals(_verificationCompletionSource, completion) && completion.TrySetResult(false)) Hide();
+            throw;
+        }
+        finally
+        {
+            var isCurrentAttempt = ReferenceEquals(_verificationCompletionSource, completion);
+            if (isCurrentAttempt)
+            {
+                _pollTimer.Stop();
+                _autoCompleteWhenReady = false;
+                _isAccountLoginMode = false;
+                _confirmRecoveryAsync = null;
+                _isRecoveryConfirmed = null;
+                _verificationCancellation = null;
+                Title = "Cloudflare 验证";
+                FinishButton.Content = "验证完成";
+            }
+
+            if (isCurrentAttempt && !completed && clearedForSwitch && cookiesBeforeSwitch is { Count: > 0 } && !_disposed && Browser.CoreWebView2 is not null)
+            {
+                try
+                {
+                    await ImportCookiesAsync(cookiesBeforeSwitch, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Info("cloudflare", $"取消切换账号后恢复旧 Cookie 失败: {ex.Message}");
+                }
+            }
+        }
+    }
+
+    private async Task<bool> TryDetectLoggedInAccountAsync(CancellationToken cancellationToken)
+    {
+        var identity = await TryReadLoggedInIdentityFromPageAsync(cancellationToken);
+        if (identity is null)
+        {
+            return false;
+        }
+
+        _detectedLoginIdentity = identity;
+        return true;
+    }
+
+    private async Task<HanimeAccountIdentity?> TryReadLoggedInIdentityFromPageAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || Browser.CoreWebView2 is null || !IsCurrentPageOnSite())
+        {
+            return null;
+        }
+
+        var payload = await Browser.CoreWebView2.ExecuteScriptAsync(
+            "JSON.stringify({ href: document.getElementById('user-modal-trigger')?.getAttribute('href') || '', name: (document.getElementById('user-modal-name')?.innerText || '').trim() })")
+            .WaitAsync(cancellationToken);
+        var info = DeserializeScriptResult<LoginIdentitySnapshot>(payload);
+        if (info is null || string.IsNullOrWhiteSpace(info.Href))
+        {
+            return null;
+        }
+
+        var match = LoginUserIdRegex.Match(info.Href);
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var userId = match.Groups[1].Value;
+        var userName = SimplifiedChineseConverter.ToSimplified((info.Name ?? string.Empty).Trim());
+        return new HanimeAccountIdentity(userId, string.IsNullOrWhiteSpace(userName) ? userId : userName, string.Empty);
+    }
+
+    private sealed class LoginIdentitySnapshot
+    {
+        public string? Href { get; set; }
+        public string? Name { get; set; }
+    }
 
     /// <summary>Auto-complete after request recovery, or let the user finish after the browser page and Cookie are ready.</summary>
     public async Task<bool> VerifyAsync(bool forceRefresh = false, CancellationToken cancellationToken = default,
@@ -29,6 +188,10 @@ public partial class CloudflareWindow
         _verificationCancellation = verificationCancellation;
         var token = verificationCancellation.Token;
         using var timing = AppLogger.IsCloudflareTimingEnabled ? new VerificationTiming(this, observation) : null;
+        _isAccountLoginMode = false;
+        _detectedLoginIdentity = null;
+        Title = "Cloudflare 验证";
+        FinishButton.Content = "验证完成";
         _confirmRecoveryAsync = confirmRecoveryAsync;
         _isRecoveryConfirmed = isRecoveryConfirmed ?? (() => true);
         _nextRecoveryCheckAt = DateTime.MinValue;
@@ -220,15 +383,20 @@ public partial class CloudflareWindow
                 return;
             }
             if (!ReferenceEquals(completion, _verificationCompletionSource) || completion.Task.IsCompleted || token.IsCancellationRequested) return;
-            if (DateTime.UtcNow < _nextRecoveryCheckAt) return;
-            _nextRecoveryCheckAt = DateTime.UtcNow + RecoveryCheckInterval;
-            StatusText.Text = "页面验证已通过，正在自动检查；也可点击“验证完成”立即继续。";
+            if (!_isAccountLoginMode)
+            {
+                if (DateTime.UtcNow < _nextRecoveryCheckAt) return;
+                _nextRecoveryCheckAt = DateTime.UtcNow + RecoveryCheckInterval;
+                StatusText.Text = "页面验证已通过，正在自动检查；也可点击“验证完成”立即继续。";
+            }
             // 手动完成不受远端探测锁阻塞，完成时也会取消这个等待。
             var recovered = await confirm(token).WaitAsync(token);
             if (!ReferenceEquals(completion, _verificationCompletionSource) || completion.Task.IsCompleted || token.IsCancellationRequested) return;
             if (!recovered)
             {
-                StatusText.Text = "已捕获有效的验证 Cookie，但原请求尚未恢复；可重试当前页面，或点击“验证完成”继续。";
+                StatusText.Text = _isAccountLoginMode
+                    ? "请在下方登录账号（建议勾选保持登录）并完成人机验证；登录成功后将自动完成绑定。"
+                    : "已捕获有效的验证 Cookie，但原请求尚未恢复；可重试当前页面，或点击“验证完成”继续。";
                 return;
             }
             // 检查后的 Cookie 可能变化；自动完成仍要求页面与原请求均已恢复。
@@ -273,6 +441,11 @@ public partial class CloudflareWindow
                 StatusText.Text = _sessionReadinessMessage;
                 return;
             }
+            if (_isAccountLoginMode && !await TryDetectLoggedInAccountAsync(token))
+            {
+                StatusText.Text = "尚未检测到登录状态，请先勾选「我是人类」并完成登录。";
+                return;
+            }
             if (ReferenceEquals(completion, _verificationCompletionSource) && !completion.Task.IsCompleted &&
                 !token.IsCancellationRequested) CompleteVerification();
         }
@@ -303,7 +476,7 @@ public partial class CloudflareWindow
     }
 
     /// <summary>手动验证和兜底共用：恢复窗口状态并显式定位，避免沿用后台初始化的屏幕外坐标。</summary>
-    private void ShowVerificationWindow(string status)
+    private void ShowVerificationWindow(string status, double width = 520, double height = 480)
     {
         try
         {
@@ -312,15 +485,16 @@ public partial class CloudflareWindow
             ShowInTaskbar = true;
             WindowStyle = WindowStyle.SingleBorderWindow;
             Topmost = false;
-            Width = 520;
-            Height = 480;
+            var workArea = SystemParameters.WorkArea;
+            Width = Math.Min(width, Math.Max(440, workArea.Width - 40));
+            Height = Math.Min(height, Math.Max(400, workArea.Height - 40));
             // WindowStartupLocation 只影响首次 Show；复用隐藏窗口必须直接重设坐标。
             var bounds = Owner is { IsVisible: true, WindowState: not WindowState.Minimized }
                 ? Owner.RestoreBounds
-                : SystemParameters.WorkArea;
+                : workArea;
             if (bounds.IsEmpty)
             {
-                bounds = SystemParameters.WorkArea;
+                bounds = workArea;
             }
 
             Left = Math.Clamp(bounds.Left + (bounds.Width - Width) / 2,

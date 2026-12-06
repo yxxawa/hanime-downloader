@@ -505,6 +505,116 @@ internal static partial class Program
                 restoreWindow.Close();
             }
         }
+
+        // 3. BindAccountInBrowserAsync opens built-in browser login, auto-detects login completion, and preserves cf_clearance when switching accounts.
+        {
+            const string bindHost = "bind-verify.example.invalid";
+            using var unusedHttp3 = Client(_ => throw new InvalidOperationException("Unexpected direct HTTP request during account bind."));
+            var bindWindow = Setup(unusedHttp3, 1, "bind-verify");
+            var bindSettings = (AppSettings)Field(bindWindow, "_settings")!;
+            bindSettings.SiteHost = bindHost;
+            var bindBrowser = new CloudflareWindow(bindHost);
+            SetField(bindWindow, "_cloudflareWindow", bindBrowser);
+            try
+            {
+                await ((Task)typeof(CloudflareWindow).GetMethod("EnsureInitializedAsync", PrivateInstance)!.Invoke(bindBrowser, null)!).WaitAsync(TimeoutForTest);
+                var webView = (Microsoft.Web.WebView2.Wpf.WebView2)bindBrowser.FindName("Browser");
+                var core = webView.CoreWebView2!;
+                foreach (var existing in await core.CookieManager.GetCookiesAsync(string.Empty))
+                {
+                    if (existing.Domain.Contains(bindHost, StringComparison.OrdinalIgnoreCase))
+                        core.CookieManager.DeleteCookie(existing);
+                }
+                // Flush async DeleteCookie IPC before seeding fresh test cookies.
+                _ = await core.CookieManager.GetCookiesAsync(string.Empty);
+
+                // Seed cf_clearance and an old auth cookie to verify switchAccount=true clears only auth cookies.
+                var cfCookie = core.CookieManager.CreateCookie("cf_clearance", "synthetic-bind-ok", bindHost, "/");
+                cfCookie.Expires = DateTime.UtcNow.AddMinutes(10);
+                cfCookie.IsSecure = true;
+                core.CookieManager.AddOrUpdateCookie(cfCookie);
+                var oldSessionCookie = core.CookieManager.CreateCookie("hanime1_session", "old-session", bindHost, "/");
+                oldSessionCookie.Expires = DateTime.UtcNow.AddMinutes(10);
+                oldSessionCookie.IsSecure = true;
+                core.CookieManager.AddOrUpdateCookie(oldSessionCookie);
+                // Flush async AddOrUpdateCookie IPC before ClearAuthCookiesKeepClearanceAsync enumerates cookies.
+                _ = await core.CookieManager.GetCookiesAsync($"https://{bindHost}/");
+
+                var loginPageLoaded = Signal();
+                var loggedIn = false;
+                core.AddWebResourceRequestedFilter($"https://{bindHost}/*", Microsoft.Web.WebView2.Core.CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += (_, e) =>
+                {
+                    var uri = new Uri(e.Request.Uri);
+                    if (uri.Host != bindHost) throw new InvalidOperationException("Unexpected external browser request.");
+                    string html;
+                    if (uri.AbsolutePath.Equals("/login", StringComparison.OrdinalIgnoreCase))
+                    {
+                        loginPageLoaded.TrySetResult();
+                        html = "<html><head><title>Login</title></head><body><form><input name='_token' value='bind-tok-1' /></form></body></html>";
+                    }
+                    else if (uri.AbsolutePath.Equals("/user/77/edit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        html = "<html><head><title>Edit</title></head><body><input name='email' value='bound@example.invalid' /></body></html>";
+                    }
+                    else
+                    {
+                        html = loggedIn
+                            ? "<html><head><title>Home</title></head><body><a id='user-modal-trigger' href='/user/77'><span id='user-modal-name'>BoundUser</span></a></body></html>"
+                            : "<html><head><title>Home</title></head><body><p>Guest</p></body></html>";
+                    }
+
+                    e.Response = core.Environment.CreateWebResourceResponse(
+                        new MemoryStream(Encoding.UTF8.GetBytes(html)),
+                        200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n");
+                };
+
+                var bindTask = (Task<HanimeAccountIdentity?>)Call(bindWindow, "BindAccountInBrowserAsync", true, CancellationToken.None)!;
+                await UntilAsync(() => bindBrowser.IsVisible);
+                await loginPageLoaded.Task.WaitAsync(TimeoutForTest);
+                var remainingCookies = await core.CookieManager.GetCookiesAsync($"https://{bindHost}/");
+                var finishButton = (System.Windows.Controls.Button)bindBrowser.FindName("FinishButton");
+                var hasCf = remainingCookies.Any(c => c.Name == "cf_clearance");
+                var hasOld = remainingCookies.Any(c => c.Name == "hanime1_session");
+                Check(bindBrowser.IsVisible &&
+                      bindBrowser.Title == "账号登录与绑定" &&
+                      Equals(finishButton.Content, "登录完成") &&
+                      !bindTask.IsCompleted &&
+                      hasCf &&
+                      !hasOld,
+                    "BindAccountInBrowserAsync opens login browser, keeps cf_clearance while clearing old auth cookies, and waits on /login");
+
+                // Simulate user completing human verification and logging in -> site redirects to authenticated homepage.
+                loggedIn = true;
+                core.Navigate($"https://{bindHost}/");
+
+                var identity = await bindTask.WaitAsync(TimeoutForTest);
+                Check(identity is { UserId: "77", UserName: "BoundUser", Email: "bound@example.invalid" } &&
+                      !bindBrowser.IsVisible &&
+                      bindBrowser.Title == "Cloudflare 验证" &&
+                      Equals(finishButton.Content, "验证完成"),
+                    "BindAccountInBrowserAsync auto-detects logged-in account, hides browser, restores window labels, and reads email");
+            }
+            finally
+            {
+                bindBrowser.ForceClose();
+                bindWindow.Close();
+            }
+        }
+
+        // Account favorites disk cache path isolates per (siteHost, userId) and stays separate from local favorites.json.
+        {
+            var cacheA = AppPaths.AccountFavoritesCacheFile("hanime1.com", "2167750");
+            var cacheB = AppPaths.AccountFavoritesCacheFile("hanime1.me", "2167750");
+            var cacheOtherUser = AppPaths.AccountFavoritesCacheFile("hanime1.com", "99999");
+            var cacheMissingUser = AppPaths.AccountFavoritesCacheFile("hanime1.com", "   ");
+            Check(!string.IsNullOrWhiteSpace(cacheA) &&
+                  !string.Equals(cacheA, AppPaths.FavoritesFile, StringComparison.OrdinalIgnoreCase) &&
+                  !string.Equals(cacheA, cacheB, StringComparison.OrdinalIgnoreCase) &&
+                  !string.Equals(cacheA, cacheOtherUser, StringComparison.OrdinalIgnoreCase) &&
+                  cacheMissingUser is null,
+                "AppPaths.AccountFavoritesCacheFile isolates synced account favorites per site and user separately from local favorites.json");
+        }
     }
 
     private sealed class FuncHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler

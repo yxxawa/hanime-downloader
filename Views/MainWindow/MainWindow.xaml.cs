@@ -94,8 +94,6 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private string _currentSearchKeyword = string.Empty;
     private int _currentPage = 1;
     private int _totalPages = 1;
-    private Regex? _cachedVideoLinkRegex;
-    private string _cachedVideoLinkRegexHost = string.Empty;
     private readonly List<string> _startupWarnings = [];
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -238,6 +236,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _isWindowClosing = true;
         CancelStartupUpdateCheck();
         CancelSessionOperations();
+        CancelPendingDetailsLoad();
         _cloudflareWindow?.ForceClose();
         _cloudflareWindow = null;
         foreach (var window in Application.Current.Windows.Cast<Window>().ToArray())
@@ -424,7 +423,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         try
         {
-            var dialog = new SettingsDialog(_settings, BindAccountAsync) { Owner = this };
+            var dialog = new SettingsDialog(_settings, BindAccountInBrowserAsync) { Owner = this };
             if (dialog.ShowDialog() != true)
             {
                 // 绑定账号时 WebView2 会话与磁盘 Cookie 已切换至新账号；即使取消其余设置，也需同步账号身份避免设置与会话割裂。
@@ -558,9 +557,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             var accountBindingChanged =
                 !string.Equals(oldAccountUserId, _settings.AccountUserId, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(oldAccountEmail, _settings.AccountEmail, StringComparison.OrdinalIgnoreCase);
-            if (IsAccountFavoritesMode && (favoritesModeChanged || accountBindingChanged || accountRebound))
+            if (IsAccountFavoritesMode)
             {
-                await SyncAccountFavoritesAsync();
+                if (accountBindingChanged || accountRebound)
+                {
+                    ReloadFavoritesForCurrentMode();
+                    await SyncAccountFavoritesAsync();
+                }
+                else if (favoritesModeChanged && !_hasAccountFavoritesCache)
+                {
+                    await SyncAccountFavoritesAsync();
+                }
             }
         }
         catch (Exception ex)
@@ -988,18 +995,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             }
         }
 
-        var match = BuildVideoLinkRegex().Match(url);
-        if (!match.Success)
+        if (!TryExtractDirectVideoId(url, out var videoId))
         {
             return null;
         }
 
-        var videoId = match.Groups[1].Value;
+        var sessionHost = _cloudflareWindow?.SessionBaseUri.Host ?? _settings.SiteHost;
         return new VideoSummary
         {
             VideoId = videoId,
             Title = $"视频 {videoId}",
-            Url = $"https://{_settings.SiteHost}/watch?v={videoId}",
+            Url = $"https://{sessionHost}/watch?v={videoId}",
             CoverUrl = string.Empty
         };
     }

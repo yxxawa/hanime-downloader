@@ -91,53 +91,129 @@ internal static partial class Program
                 "canceled in-flight fetch that later faults is cleaned up and never poisons subsequent calls");
         }
 
-        // C-3: Explicit password login rejects mismatched account instead of silently binding previous user.
+        // Browser-session account verification: reads current logged-in identity, populates email, and detects logged-out or blocked states.
         {
             var b = Browser();
-            var loggedInHome = new BrowserFetchResult
-            {
-                Status = 200,
-                Html = "<html><body><a id='user-modal-trigger' href='/user/11'><span id='user-modal-name'>OldUser</span></a><input name='_token' value='tok1' /></body></html>"
-            };
-            var editAccountA = new BrowserFetchResult
-            {
-                Status = 200,
-                Html = "<html><body><input name='email' value='old@example.invalid' /></body></html>"
-            };
-            var loginPage = new BrowserFetchResult
-            {
-                Status = 200,
-                Html = "<html><body><input name='_token' value='tok2' /></body></html>"
-            };
-            var step = 0;
             b.PageHandler = (url, _) =>
             {
-                if (url == "login") return Task.FromResult<BrowserFetchResult?>(loginPage);
-                if (url.StartsWith("user/11/edit", StringComparison.OrdinalIgnoreCase)) return Task.FromResult<BrowserFetchResult?>(editAccountA);
-                if (url == string.Empty)
+                if (url == "user/42/edit")
+                    return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+                    {
+                        Status = 200,
+                        Html = "<html><body><input name='email' value='tester@example.invalid' /></body></html>"
+                    });
+                return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
                 {
-                    step++;
-                    return Task.FromResult<BrowserFetchResult?>(step == 1
-                        ? new BrowserFetchResult { Status = 200, Html = "<html><body>Guest</body></html>" }
-                        : loggedInHome);
-                }
-                return Task.FromResult<BrowserFetchResult?>(loggedInHome);
+                    Status = 200,
+                    Html = "<html><body><a id='user-modal-trigger' href='/user/42'><span id='user-modal-name'>Tester</span></a></body></html>"
+                });
             };
-            b.DirectPostHandler = (_, _, _, _) => Task.FromResult<BrowserFetchResult?>(loggedInHome);
             var account = new HanimeAccountService(b, "hanime1.me");
-            var rejectedMismatch = false;
+            var identity = await account.EnsureSessionAccountAsync();
+            Check(identity.UserId == "42" && identity.UserName == "Tester" && identity.Email == "tester@example.invalid",
+                "EnsureSessionAccountAsync resolves active browser session identity and email");
+
+            var ambiguousBrowser = Browser();
+            ambiguousBrowser.PageHandler = (_, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+            {
+                Status = 200,
+                Html = "<html><body>Partial page without auth header</body></html>"
+            });
+            var threwAmbiguousWithoutExpired = false;
+            try { await new HanimeAccountService(ambiguousBrowser, "hanime1.me").EnsureSessionAccountAsync(); }
+            catch (AccountSessionExpiredException) { threwAmbiguousWithoutExpired = false; }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("重新登录", StringComparison.Ordinal)) { threwAmbiguousWithoutExpired = true; }
+            Check(threwAmbiguousWithoutExpired, "ambiguous page without /login trigger does not falsely raise AccountSessionExpiredException");
+
+            var blockedBrowser = Browser();
+            blockedBrowser.HasSessionCookies = false;
+            var threwCf = false;
+            try { await new HanimeAccountService(blockedBrowser, "hanime1.me").EnsureSessionAccountAsync(); }
+            catch (CloudflareChallengeException) { threwCf = true; }
+            Check(threwCf, "EnsureSessionAccountAsync throws CloudflareChallengeException when session cookies are missing");
+
+            // Edge-cached guest homepage falls back to authenticated /user/{id}/edit page, preserves knownUserName, and reads email.
+            var cachedHomeBrowser = Browser();
+            cachedHomeBrowser.PageHandler = (url, _) =>
+            {
+                if (url == string.Empty)
+                    return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+                    {
+                        Status = 200,
+                        Url = "https://hanime1.me/",
+                        Html = "<html><body><a id='user-modal-trigger' href='/login'>Login</a></body></html>"
+                    });
+                if (url.Equals("user/42/edit", StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+                    {
+                        Status = 200,
+                        Url = "https://hanime1.me/user/42/edit",
+                        Html = "<html><body><a id='user-modal-trigger' href='/user/42'></a><input name='email' value='edit@example.invalid' /></body></html>"
+                    });
+                return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult { Status = 200, Html = "<html></html>" });
+            };
+            var verifiedViaEdit = await new HanimeAccountService(cachedHomeBrowser, "hanime1.me")
+                .EnsureSessionAccountAsync(knownUserId: "42", knownUserName: "Tester");
+            Check(verifiedViaEdit.UserId == "42" && verifiedViaEdit.UserName == "Tester" && verifiedViaEdit.Email == "edit@example.invalid",
+                "EnsureSessionAccountAsync verifies login via /user/{id}/edit when homepage returns cached guest HTML");
+
+            // Unauthenticated /user/{id}/edit redirecting to /login and public profile links must NEVER be falsely treated as logged in.
+            var guestRedirectBrowser = Browser();
+            guestRedirectBrowser.PageHandler = (url, _) =>
+            {
+                if (url.Equals("user/42/edit", StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+                    {
+                        Status = 200,
+                        Url = "https://hanime1.me/login",
+                        Html = "<html><body><a id='user-modal-trigger' href='https://hanime1.me/login'>Login</a></body></html>"
+                    });
+                return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+                {
+                    Status = 200,
+                    Url = "https://hanime1.me/",
+                    Html = "<html><body><a id='user-modal-trigger' href='https://hanime1.me/login'>Login</a><a href='/user/42/likes?page=2'>Likes</a><a href='/user/42/playlists'>Lists</a></body></html>"
+                });
+            };
+            var rejectedGuest = false;
             try
             {
-                await account.EnsureLoggedInAsync("new@example.invalid", "wrong-password");
+                await new HanimeAccountService(guestRedirectBrowser, "hanime1.me")
+                    .EnsureSessionAccountAsync(knownUserId: "42", knownUserName: "Tester");
             }
-            catch (InvalidOperationException ex) when (ex.Message.Contains("不一致", StringComparison.Ordinal))
+            catch (AccountSessionExpiredException)
             {
-                rejectedMismatch = true;
+                rejectedGuest = true;
             }
-            Check(rejectedMismatch, "explicit password login rejects mismatched actual account email");
+            Check(rejectedGuest, "confirmed /login trigger raises AccountSessionExpiredException and ignores public /user/{id}/likes links");
+
+            // SetFavoriteAsync HTTP 500 when logged out raises AccountSessionExpiredException instead of raw HTTP 500.
+            var loggedOutLikeBrowser = Browser();
+            loggedOutLikeBrowser.PageHandler = (_, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+            {
+                Status = 200,
+                Url = "https://hanime1.me/",
+                Html = "<html><body><input name='_token' value='tok' /><a id='user-modal-trigger' href='https://hanime1.me/login'>Login</a></body></html>"
+            });
+            loggedOutLikeBrowser.PostHandler = (_, _, _, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+            {
+                Status = 500,
+                Url = "https://hanime1.me/like",
+                Html = "Server Error"
+            });
+            var likePromptedRelogin = false;
+            try
+            {
+                await new HanimeAccountService(loggedOutLikeBrowser, "hanime1.me").SetFavoriteAsync("100", true, "42");
+            }
+            catch (AccountSessionExpiredException)
+            {
+                likePromptedRelogin = true;
+            }
+            Check(likePromptedRelogin, "SetFavoriteAsync HTTP 500 while logged out raises AccountSessionExpiredException");
         }
 
-        // M-4: FetchFavoriteVideosAsync throws when redirected to /login instead of returning empty favorites.
+        // M-4: FetchFavoriteVideosAsync raises AccountSessionExpiredException when redirected to /login instead of returning empty favorites.
         {
             var b = Browser();
             b.PageHandler = (_, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
@@ -152,11 +228,153 @@ internal static partial class Program
             {
                 await account.FetchFavoriteVideosAsync("11");
             }
-            catch (InvalidOperationException)
+            catch (AccountSessionExpiredException)
             {
                 threwLoginRedirect = true;
             }
-            Check(threwLoginRedirect, "FetchFavoriteVideosAsync throws on /login redirect instead of clearing favorites");
+            Check(threwLoginRedirect, "FetchFavoriteVideosAsync raises AccountSessionExpiredException on /login redirect");
         }
+
+        // VideoLinkParser: accepts preset/alias/custom watch URLs and NEVER treats pure digits as direct video IDs.
+        {
+            Check(VideoLinkParser.TryExtractVideoId("https://hanime1.me/watch?v=409642", ["hanime1.com"], out var id1) && id1 == "409642",
+                "VideoLinkParser parses hanime1.me watch URL even when configured site is hanime1.com");
+            Check(VideoLinkParser.TryExtractVideoId("https://www.hanime1.me/watch?foo=1&v=409642&list=9#top", ["hanime1.com"], out var id2) && id2 == "409642",
+                "VideoLinkParser parses www host, extra query parameters, and fragment");
+            Check(VideoLinkParser.TryExtractVideoId("hanime1.me/watch?v=409642", ["hanime1.com"], out var id3) && id3 == "409642",
+                "VideoLinkParser parses schemeless watch URL");
+            Check(VideoLinkParser.TryExtractVideoId("https://mirror.example.invalid/watch?v=88", ["mirror.example.invalid"], out var id4) && id4 == "88",
+                "VideoLinkParser parses custom configured host watch URL");
+            Check(!VideoLinkParser.TryExtractVideoId("409642", ["hanime1.me", "hanime1.com"], out _),
+                "VideoLinkParser treats pure numeric query as normal search rather than direct video ID");
+            Check(!VideoLinkParser.TryExtractVideoId("2026", ["hanime1.me"], out _),
+                "VideoLinkParser does not intercept short numeric search terms");
+            Check(!VideoLinkParser.TryExtractVideoId("https://other.example.invalid/watch?v=409642", ["hanime1.me"], out _),
+                "VideoLinkParser ignores unrelated external host URLs");
+        }
+
+        // Watch metadata parsing: strips Material Icons ligature (thumb_up) from Likes and extracts accurate Duration without stealing related-card duration.
+        {
+            var b = Browser();
+            using var h = new Handler(Good);
+            using var http = new HttpClient(h);
+            var api = new HanimeApiClient(b, http, "hanime1.me");
+
+            b.PageHandler = (_, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+            {
+                Status = 200,
+                Url = "https://hanime1.me/watch?v=409642",
+                Html = """
+                    <html><head>
+                      <script type="application/ld+json">{"@type":"VideoObject","duration":"PT3M45S"}</script>
+                    </head><body>
+                      <div id="shareBtn-title">Demo Video</div>
+                      <div class="video-description-panel">2026-12-06 觀看次數：2.7萬次</div>
+                      <button id="video-like-btn"><i class="material-icons">thumb_up</i><span>98% (285)</span></button>
+                      <div class="related-watch-wrap"><a href="/watch?v=999999"><div class="card-mobile-duration">59:59</div><div class="home-rows-videos-title">Other</div></a></div>
+                      <video id="player"><source src="https://cdn.example.invalid/v.mp4" size="720" type="video/mp4" /></video>
+                    </body></html>
+                    """
+            });
+            var details = await api.GetDetailsAsync("409642", VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Meta | VideoDetailsLoadOptions.RelatedVideos | VideoDetailsLoadOptions.Sources);
+            Check(details is not null && details.Likes == "98% (285)" && !details.Likes.Contains("thumb_up", StringComparison.OrdinalIgnoreCase),
+                "Likes parser strips Material Icons thumb_up ligature element");
+            Check(details is not null && details.Duration == "03:45",
+                "Watch duration parser extracts JSON-LD ISO-8601 duration instead of unrelated related-card duration");
+            Check(details is not null && details.RelatedVideos.Count == 1 && details.RelatedVideos[0].Duration == "59:59",
+                "Related video summary preserves its own card duration");
+
+            // Plain text thumb_up fallback and unrelated card duration rejection when JSON-LD is absent.
+            var docNoDuration = new HtmlAgilityPack.HtmlDocument();
+            docNoDuration.LoadHtml("""
+                <html><body>
+                  <button id="video-like-btn">thumb_up98%（285）</button>
+                  <div class="related-watch-wrap"><a href="/watch?v=999999"><div class="card-mobile-duration">12:34</div></a></div>
+                </body></html>
+                """);
+            var cleanedLikes = HanimeApiClient.ExtractLikesText(docNoDuration.DocumentNode.SelectSingleNode("//*[@id='video-like-btn']"));
+            var noWrongDuration = HanimeApiClient.ExtractWatchDuration(docNoDuration, "409642", string.Empty);
+            Check(cleanedLikes == "98%（285）", "Likes parser strips bare leading thumb_up ligature text");
+            Check(string.IsNullOrEmpty(noWrongDuration), "Watch duration parser never steals an unrelated video's card-mobile-duration");
+
+            // Current-video playlist card duration IS matched when linked to the current videoId.
+            var docCurrentCard = new HtmlAgilityPack.HtmlDocument();
+            docCurrentCard.LoadHtml("""
+                <html><body>
+                  <div class="related-watch-wrap"><a href="/watch?v=999999"><div class="card-mobile-duration">12:34</div></a></div>
+                  <div class="related-watch-wrap"><a href="/watch?v=409642"><div class="card-mobile-duration">06:15</div></a></div>
+                </body></html>
+                """);
+            Check(HanimeApiClient.ExtractWatchDuration(docCurrentCard, "409642", string.Empty) == "06:15",
+                "Watch duration parser picks card-mobile-duration only for the current videoId");
+        }
+
+        // VideoDurationProber: MP4 moov/mvhd (faststart v0 + tail v1) and HLS #EXTINF sum.
+        {
+            static byte[] BuildMvhdV0(uint timescale, uint duration)
+            {
+                var box = new byte[108];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(0, 4), 108);
+                box[4] = (byte)'m'; box[5] = (byte)'v'; box[6] = (byte)'h'; box[7] = (byte)'d';
+                box[8] = 0; // version 0
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(20, 4), timescale);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(24, 4), duration);
+                return box;
+            }
+
+            static byte[] BuildMvhdV1(uint timescale, ulong duration)
+            {
+                var box = new byte[120];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(0, 4), 120);
+                box[4] = (byte)'m'; box[5] = (byte)'v'; box[6] = (byte)'h'; box[7] = (byte)'d';
+                box[8] = 1; // version 1
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(28, 4), timescale);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(box.AsSpan(32, 8), duration);
+                return box;
+            }
+
+            static byte[] WrapBox(string type, byte[] payload)
+            {
+                var box = new byte[8 + payload.Length];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(0, 4), (uint)box.Length);
+                for (var i = 0; i < 4; i++) box[4 + i] = (byte)type[i];
+                payload.CopyTo(box, 8);
+                return box;
+            }
+
+            var ftyp = WrapBox("ftyp", new byte[16]);
+            var moovV0 = WrapBox("moov", BuildMvhdV0(1000, 225_000)); // 3m45s
+            var faststartMp4 = ftyp.Concat(moovV0).ToArray();
+            Check(VideoDurationProber.TryParseMp4DurationFromBytes(faststartMp4, out var s0, out _) &&
+                  VideoDurationProber.FormatSeconds(s0) == "03:45",
+                "VideoDurationProber parses faststart MP4 mvhd v0 duration");
+
+            var moovV1 = WrapBox("moov", BuildMvhdV1(90_000, 90_000UL * 3725)); // 1:02:05
+            var tailChunk = new byte[37].Concat(moovV1).ToArray();
+            Check(VideoDurationProber.TryScanMvhdInBuffer(tailChunk, out var s1) &&
+                  VideoDurationProber.FormatSeconds(s1) == "1:02:05",
+                "VideoDurationProber scans unaligned tail MP4 mvhd v1 duration");
+
+            using var hlsClient = new HttpClient(new InlineHttpHandler(req =>
+            {
+                var url = req.RequestUri!.AbsoluteUri;
+                var body = url.EndsWith("master.m3u8", StringComparison.Ordinal)
+                    ? "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nindex.m3u8\n"
+                    : "#EXTM3U\n#EXTINF:10.0,\ns1.ts\n#EXTINF:125.4,\ns2.ts\n#EXT-X-ENDLIST\n";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+            }));
+            var hlsDuration = await VideoDurationProber.ProbeDurationAsync(
+                hlsClient,
+                [new VideoSource { Url = "https://cdn.example.invalid/master.m3u8", Type = "application/x-mpegURL", Quality = 720 }],
+                "https://hanime1.me/watch?v=409642",
+                CancellationToken.None);
+            Check(hlsDuration == "02:15", "VideoDurationProber resolves HLS master playlist and sums #EXTINF durations");
+        }
+    }
+
+    private sealed class InlineHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
     }
 }
