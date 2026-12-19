@@ -215,8 +215,11 @@ internal static partial class Program
         Check(hlsHtml.Contains("id=\"errorBanner\"", StringComparison.Ordinal) &&
               hlsHtml.Contains("__hanimeSeekApplied", StringComparison.Ordinal) &&
               hlsHtml.Contains("hls.startLoad()", StringComparison.Ordinal) &&
-              hlsHtml.Contains("hls.recoverMediaError()", StringComparison.Ordinal),
-            "PlayerPageBuilder emits visible error banner, seekApplied handshake, and HLS recovery");
+              hlsHtml.Contains("hls.recoverMediaError()", StringComparison.Ordinal) &&
+              hlsHtml.Contains("id=\"framePreview\"", StringComparison.Ordinal) &&
+              hlsHtml.Contains("HLS ???????", StringComparison.Ordinal) &&
+              hlsHtml.Contains("mediaIsHls", StringComparison.Ordinal),
+            "PlayerPageBuilder emits playback recovery, fullscreen controls, and buffered frame preview");
 
         // Signed-URL / rotated-edge MP4 resume and persisted progress reporting.
         {
@@ -347,7 +350,7 @@ internal static partial class Program
     private static async Task CheckPostRestartQueueVerificationAndConcurrencyAsync()
     {
         // 1. Restarted app with _apiClient == null, no valid cookies, and 3 failed items retried at once:
-        //    - immediately opens verification popup instead of failing as "无可用链接";
+        //    - immediately opens verification popup instead of failing as "?????";
         //    - respects MaxConcurrentDownloads = 1 even when all 3 items are in _reResolveItems (no all-blue storm);
         //    - after verification completes, ONLY loads the active downloading item (never refreshes the whole queue).
         const string host = "restart-queue.example.invalid";
@@ -490,7 +493,7 @@ internal static partial class Program
                 var queue = ((System.Collections.IList)Field(restoreWindow, "_downloadQueue")!).Cast<object>().ToList();
                 Check(queue.Count == 2 &&
                       Get(queue[0], "QueueState")?.ToString() == "Paused" &&
-                      Get(queue[0], "StageText")?.ToString() == "暂停" &&
+                      Get(queue[0], "StageText")?.ToString() == "??" &&
                       Get(queue[0], "ShowProgress") is true &&
                       Get(queue[0], "ProgressValue") is double restoredPct && Math.Abs(restoredPct - 50d) < 0.01 &&
                       (Get(queue[0], "QueueStatusText")?.ToString()?.Contains("50.0%", StringComparison.Ordinal) ?? false) &&
@@ -577,8 +580,8 @@ internal static partial class Program
                 var hasCf = remainingCookies.Any(c => c.Name == "cf_clearance");
                 var hasOld = remainingCookies.Any(c => c.Name == "hanime1_session");
                 Check(bindBrowser.IsVisible &&
-                      bindBrowser.Title == "账号登录与绑定" &&
-                      Equals(finishButton.Content, "登录完成") &&
+                      bindBrowser.Title == "???????" &&
+                      Equals(finishButton.Content, "????") &&
                       !bindTask.IsCompleted &&
                       hasCf &&
                       !hasOld,
@@ -591,8 +594,8 @@ internal static partial class Program
                 var identity = await bindTask.WaitAsync(TimeoutForTest);
                 Check(identity is { UserId: "77", UserName: "BoundUser", Email: "bound@example.invalid" } &&
                       !bindBrowser.IsVisible &&
-                      bindBrowser.Title == "Cloudflare 验证" &&
-                      Equals(finishButton.Content, "验证完成"),
+                      bindBrowser.Title == "Cloudflare ??" &&
+                      Equals(finishButton.Content, "????"),
                     "BindAccountInBrowserAsync auto-detects logged-in account, hides browser, restores window labels, and reads email");
             }
             finally
@@ -623,3 +626,4 @@ internal static partial class Program
             Task.FromResult(handler(request));
     }
 }
+

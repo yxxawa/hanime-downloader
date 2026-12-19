@@ -16,7 +16,7 @@ public static class PlayerPageBuilder
     public static string Build(string title, string videoUrl, string type, double? restoredPosition = null, double? restoredVolume = null)
     {
         var encodedUrl = JsonSerializer.Serialize(videoUrl);
-        var encodedTitle = JsonSerializer.Serialize(string.IsNullOrWhiteSpace(title) ? "播放" : title);
+        var encodedTitle = JsonSerializer.Serialize(string.IsNullOrWhiteSpace(title) ? "??" : title);
         var isHls = IsHls(type, videoUrl);
         var mimeType = isHls ? "application/vnd.apple.mpegurl" : "video/mp4";
         var hlsPlayer = BuildPlayerScript(isHls, encodedUrl, mimeType);
@@ -32,7 +32,7 @@ public static class PlayerPageBuilder
         html.AppendLine("<html lang=\"zh-CN\"><head>");
         html.AppendLine("<meta charset=\"utf-8\" />");
         html.AppendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
-        html.Append("<title>").Append(System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(title) ? "播放" : title)).AppendLine("</title>");
+        html.Append("<title>").Append(System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(title) ? "??" : title)).AppendLine("</title>");
         html.AppendLine("""
 <style>
   :root {
@@ -215,6 +215,48 @@ public static class PlayerPageBuilder
   .scrubber-wrap:hover .time-tooltip,
   .scrubber-wrap.dragging .time-tooltip { opacity: 1; }
 
+  .frame-preview {
+    position: absolute; left: 0; bottom: 31px;
+    width: 190px; height: 108px;
+    transform: translateX(-50%) translateY(5px);
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(20, 20, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.12s ease, transform 0.12s ease;
+    z-index: 12;
+    overflow: hidden;
+  }
+  .frame-preview.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .frame-preview video {
+    width: 100%; height: 100%; object-fit: contain;
+    display: block; background: #000; border-radius: 5px;
+  }
+  .frame-preview.loading::after {
+    content: "???????";
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.42);
+    color: rgba(255, 255, 255, 0.82);
+    font-size: 11px;
+  }
+  .frame-preview.unavailable::after {
+    content: "HLS ???????";
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.72);
+    color: rgba(255, 255, 255, 0.82);
+    font-size: 11px;
+  }
+  .frame-preview-time {
+    position: absolute; right: 6px; bottom: 5px;
+    padding: 1px 4px; border-radius: 4px;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff; font-size: 10px; font-variant-numeric: tabular-nums;
+  }
+
   /* Control Row */
   .controls-row {
     display: flex; align-items: center; justify-content: space-between;
@@ -300,7 +342,7 @@ public static class PlayerPageBuilder
   <video id="video" autoplay playsinline></video>
   <div class="vignette"></div>
   <div id="spinner" class="spinner show"></div>
-  <button id="centerPlay" class="center-play" aria-label="播放">
+  <button id="centerPlay" class="center-play" aria-label="??">
     <svg viewBox="0 0 24 24"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.02-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14z"/></svg>
   </button>
   <div id="hud" class="hud"></div>
@@ -314,22 +356,26 @@ public static class PlayerPageBuilder
         <div id="thumb" class="scrubber-thumb"></div>
       </div>
       <div id="timeTip" class="time-tooltip">0:00</div>
+      <div id="framePreview" class="frame-preview">
+        <video id="framePreviewVideo" muted playsinline preload="metadata"></video>
+        <div id="framePreviewTime" class="frame-preview-time">0:00</div>
+      </div>
     </div>
 
     <div class="controls-row">
       <div class="group">
-        <button id="playBtn" class="icon-btn" title="播放 / 暂停 (Space)">
+        <button id="playBtn" class="icon-btn" title="?? / ?? (Space)">
           <svg id="playIcon" viewBox="0 0 24 24" fill="currentColor"><path d="M7.5 5.2v13.6c0 .8.87 1.28 1.54.85l10.6-6.8a1 1 0 0 0 0-1.7L9.04 4.35a1 1 0 0 0-1.54.85z"/></svg>
           <svg id="pauseIcon" viewBox="0 0 24 24" fill="currentColor" style="display:none"><rect x="6" y="5" width="4.2" height="14" rx="1.4"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.4"/></svg>
         </button>
 
-        <button id="backBtn" class="icon-btn" title="快退 10 秒">
+        <button id="backBtn" class="icon-btn" title="?? 10 ?">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 14l-4-3 4-3"/><path d="M5 11h9a5 5 0 1 1 0 10h-2"/>
           </svg>
         </button>
 
-        <button id="fwdBtn" class="icon-btn" title="快进 10 秒">
+        <button id="fwdBtn" class="icon-btn" title="?? 10 ?">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M15 14l4-3-4-3"/><path d="M19 11h-9a5 5 0 1 0 0 10h2"/>
           </svg>
@@ -342,7 +388,7 @@ public static class PlayerPageBuilder
 
       <div class="group">
         <div class="vol-group">
-          <button id="muteBtn" class="icon-btn" title="静音 (M)">
+          <button id="muteBtn" class="icon-btn" title="?? (M)">
             <svg id="volHighIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.8a9 9 0 0 1 0 12.4"/>
             </svg>
@@ -350,11 +396,11 @@ public static class PlayerPageBuilder
               <path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/>
             </svg>
           </button>
-          <input id="volSlider" class="vol-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="音量"/>
+          <input id="volSlider" class="vol-slider" type="range" min="0" max="1" step="0.01" value="1" aria-label="??"/>
         </div>
 
         <div class="speed-wrap">
-          <button id="speedBtn" class="pill-btn" title="倍速播放">1.0x</button>
+          <button id="speedBtn" class="pill-btn" title="????">1.0x</button>
           <div id="speedMenu" class="speed-menu">
             <button class="speed-item" data-rate="2">2.0x</button>
             <button class="speed-item" data-rate="1.5">1.5x</button>
@@ -365,13 +411,13 @@ public static class PlayerPageBuilder
           </div>
         </div>
 
-        <button id="pipBtn" class="icon-btn" title="画中画" style="display:none">
+        <button id="pipBtn" class="icon-btn" title="???" style="display:none">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="5" width="18" height="14" rx="2.5"/><rect x="12" y="11" width="6.5" height="5" rx="1" fill="currentColor" stroke="none"/>
           </svg>
         </button>
 
-        <button id="fsBtn" class="icon-btn" title="全屏 (F)">
+        <button id="fsBtn" class="icon-btn" title="?? (F)">
           <svg id="fsEnterIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4 9V5a1 1 0 0 1 1-1h4"/><path d="M20 9V5a1 1 0 0 0-1-1h-4"/>
             <path d="M4 15v4a1 1 0 0 0 1 1h4"/><path d="M20 15v4a1 1 0 0 1-1 1h-4"/>
@@ -389,6 +435,7 @@ public static class PlayerPageBuilder
 """);
         html.Append("const restoredPosition = ").Append(restoredPosLiteral).AppendLine(";");
         html.Append("const restoredVolume = ").Append(restoredVolLiteral).AppendLine(";");
+        html.Append("const mediaIsHls = ").Append(isHls ? "true" : "false").AppendLine(";");
         html.Append("const mediaTitle = ").Append(encodedTitle).AppendLine(";");
         html.AppendLine("""
 const stage = document.getElementById('stage');
@@ -402,6 +449,9 @@ const bufBar = document.getElementById('bufBar');
 const playBar = document.getElementById('playBar');
 const thumb = document.getElementById('thumb');
 const timeTip = document.getElementById('timeTip');
+const framePreview = document.getElementById('framePreview');
+const framePreviewVideo = document.getElementById('framePreviewVideo');
+const framePreviewTime = document.getElementById('framePreviewTime');
 const playBtn = document.getElementById('playBtn');
 const playIcon = document.getElementById('playIcon');
 const pauseIcon = document.getElementById('pauseIcon');
@@ -457,9 +507,11 @@ function postPlaybackState(force) {
 
 let idleTimer = null;
 let hudTimer = null;
+let framePreviewTimer = null;
+let framePreviewRequest = 0;
 let isDragging = false;
-let pointerInsideDock = false;
 let lastNonZeroVol = 1;
+let previewSource = '';
 
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -482,9 +534,83 @@ function showHud(text) {
 function wakeControls() {
   stage.classList.remove('idle');
   clearTimeout(idleTimer);
-  if (!video.paused && !pointerInsideDock && !isDragging && !speedMenu.classList.contains('open')) {
+  if (!video.paused && !isDragging && !speedMenu.classList.contains('open')) {
     idleTimer = setTimeout(() => stage.classList.add('idle'), 2600);
   }
+}
+
+function isBufferedAt(target) {
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (target >= video.buffered.start(i) - 0.1 && target <= video.buffered.end(i) + 0.1) return true;
+  }
+  return false;
+}
+
+function hideFramePreview() {
+  framePreviewRequest++;
+  clearTimeout(framePreviewTimer);
+  framePreview.classList.remove('show', 'loading', 'unavailable');
+}
+
+function setFramePreviewPosition(clientX) {
+  const rect = scrubber.getBoundingClientRect();
+  const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+  const halfWidth = Math.min(95, Math.max(0, rect.width / 2));
+  const center = Math.max(halfWidth, Math.min(rect.width - halfWidth, x));
+  framePreview.style.left = center + 'px';
+  framePreviewTime.textContent = formatTime((video.duration || 0) * (rect.width > 0 ? x / rect.width : 0));
+}
+
+function scheduleFramePreview(clientX) {
+  wakeControls();
+  setFramePreviewPosition(clientX);
+  clearTimeout(framePreviewTimer);
+  framePreviewTimer = setTimeout(() => showFramePreview(clientX), 70);
+}
+
+function showFramePreview(clientX) {
+  const duration = video.duration;
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  const rect = scrubber.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+  const target = ratio * duration;
+  const request = ++framePreviewRequest;
+  setFramePreviewPosition(clientX);
+  framePreview.classList.add('show');
+  framePreview.classList.remove('unavailable');
+
+  // HLS played by hls.js has no independent random-access preview stream. Avoid
+  // creating a second HLS pipeline or disturbing the playing video.
+  if (mediaIsHls && window.__hanimeHls) {
+    framePreview.classList.add('unavailable');
+    framePreview.classList.remove('loading');
+    return;
+  }
+
+  const source = video.currentSrc || video.src;
+  if (!source) return;
+  if (previewSource !== source) {
+    previewSource = source;
+    framePreviewVideo.src = source;
+    framePreviewVideo.load();
+  }
+
+  framePreview.classList.add('loading');
+  const finish = () => {
+    if (request !== framePreviewRequest) return;
+    framePreview.classList.remove('loading');
+  };
+  framePreviewVideo.onloadedmetadata = () => {
+    if (request !== framePreviewRequest) return;
+    try { framePreviewVideo.currentTime = Math.max(0, Math.min(target, framePreviewVideo.duration || target)); }
+    catch { finish(); }
+  };
+  framePreviewVideo.onseeked = finish;
+  try {
+    if (framePreviewVideo.readyState >= 1) {
+      framePreviewVideo.currentTime = Math.max(0, Math.min(target, framePreviewVideo.duration || target));
+    }
+  } catch { finish(); }
 }
 
 function syncPlayState() {
@@ -534,7 +660,7 @@ function syncVolume() {
 
 function togglePlay() {
   if (video.paused || video.ended) {
-    video.play().catch(() => showHud('请点击播放按钮开始播放'));
+    video.play().catch(() => showHud('???????????'));
   } else {
     video.pause();
   }
@@ -545,7 +671,7 @@ function seekBy(delta) {
   const target = Math.max(0, Math.min(video.duration, (video.currentTime || 0) + delta));
   video.currentTime = target;
   syncProgress();
-  showHud((delta > 0 ? '+' : '') + delta + 's · ' + formatTime(target));
+  showHud((delta > 0 ? '+' : '') + delta + 's ? ' + formatTime(target));
   wakeControls();
 }
 
@@ -557,7 +683,7 @@ function setRate(rate) {
   speedMenu.querySelectorAll('.speed-item').forEach(btn => {
     btn.classList.toggle('selected', Number(btn.dataset.rate) === clamped);
   });
-  showHud('倍速 ' + speedBtn.textContent);
+  showHud('?? ' + speedBtn.textContent);
 }
 
 function toggleFullscreen() {
@@ -588,7 +714,7 @@ if (restoredPosition > 3) {
     if (restoredPosition > 0 && video.duration > 0 && restoredPosition < video.duration - 3) {
       try {
         video.currentTime = restoredPosition;
-        showHud('已从 ' + formatTime(restoredPosition) + ' 续播');
+        showHud('?? ' + formatTime(restoredPosition) + ' ??');
       } catch {}
     }
     window.__hanimeSeekApplied = true;
@@ -617,11 +743,11 @@ muteBtn.addEventListener('click', (e) => {
   if (video.muted || video.volume === 0) {
     video.muted = false;
     video.volume = lastNonZeroVol > 0 ? lastNonZeroVol : 0.8;
-    showHud('音量 ' + Math.round(video.volume * 100) + '%');
+    showHud('?? ' + Math.round(video.volume * 100) + '%');
   } else {
     lastNonZeroVol = video.volume;
     video.muted = true;
-    showHud('已静音');
+    showHud('???');
   }
 });
 
@@ -631,7 +757,7 @@ volSlider.addEventListener('input', (e) => {
   video.muted = val === 0;
   video.volume = val;
   if (val > 0) lastNonZeroVol = val;
-  showHud(val === 0 ? '已静音' : '音量 ' + Math.round(val * 100) + '%');
+  showHud(val === 0 ? '???' : '?? ' + Math.round(val * 100) + '%');
 });
 
 speedBtn.addEventListener('click', (e) => {
@@ -689,6 +815,7 @@ scrubber.addEventListener('pointerdown', (e) => {
 });
 scrubber.addEventListener('pointermove', (e) => {
   updateScrubPreview(e.clientX, isDragging);
+  scheduleFramePreview(e.clientX);
 });
 scrubber.addEventListener('pointerup', (e) => {
   if (!isDragging) return;
@@ -701,7 +828,9 @@ scrubber.addEventListener('pointerup', (e) => {
 scrubber.addEventListener('pointercancel', () => {
   isDragging = false;
   scrubber.classList.remove('dragging');
+  hideFramePreview();
 });
+scrubber.addEventListener('pointerleave', hideFramePreview);
 
 // Stage click / double-click & auto-hide
 let clickTimer = null;
@@ -719,8 +848,8 @@ stage.addEventListener('mousemove', wakeControls);
 stage.addEventListener('mouseleave', () => {
   if (!video.paused && !isDragging) stage.classList.add('idle');
 });
-dock.addEventListener('mouseenter', () => { pointerInsideDock = true; wakeControls(); });
-dock.addEventListener('mouseleave', () => { pointerInsideDock = false; wakeControls(); });
+dock.addEventListener('mouseenter', wakeControls);
+dock.addEventListener('mouseleave', wakeControls);
 
 // Keyboard shortcuts
 document.addEventListener('keydown', (e) => {
@@ -744,7 +873,7 @@ document.addEventListener('keydown', (e) => {
       video.muted = false;
       video.volume = Math.min(1, Math.round((video.volume + 0.05) * 100) / 100);
       lastNonZeroVol = video.volume;
-      showHud('音量 ' + Math.round(video.volume * 100) + '%');
+      showHud('?? ' + Math.round(video.volume * 100) + '%');
       wakeControls();
       break;
     case 'ArrowDown':
@@ -752,7 +881,7 @@ document.addEventListener('keydown', (e) => {
       video.volume = Math.max(0, Math.round((video.volume - 0.05) * 100) / 100);
       video.muted = video.volume === 0;
       if (video.volume > 0) lastNonZeroVol = video.volume;
-      showHud(video.volume === 0 ? '已静音' : '音量 ' + Math.round(video.volume * 100) + '%');
+      showHud(video.volume === 0 ? '???' : '?? ' + Math.round(video.volume * 100) + '%');
       wakeControls();
       break;
     case 'KeyM':
@@ -783,7 +912,7 @@ try {
         html.AppendLine(hlsPlayer);
         html.AppendLine("""
 } catch (exception) {
-  showError(exception && exception.message ? exception.message : '播放器初始化失败');
+  showError(exception && exception.message ? exception.message : '????????');
   spinner.classList.remove('show');
 }
 window.addEventListener('beforeunload', () => { try { if (window.__hanimeHls) window.__hanimeHls.destroy(); } catch {} });
@@ -798,17 +927,17 @@ window.addEventListener('beforeunload', () => { try { if (window.__hanimeHls) wi
         {
             return
                 "video.src = " + encodedUrl + "; video.type = " + JsonSerializer.Serialize(mimeType) + ";" +
-                "video.addEventListener('error', () => { spinner.classList.remove('show'); showError('视频加载失败: ' + (video.error ? (video.error.code + ' ' + (video.error.message || '')) : '未知错误')); });" +
-                "video.play().catch(() => { spinner.classList.remove('show'); centerPlay.classList.add('show'); showHud('点击屏幕开始播放'); });";
+                "video.addEventListener('error', () => { spinner.classList.remove('show'); showError('??????: ' + (video.error ? (video.error.code + ' ' + (video.error.message || '')) : '????')); });" +
+                "video.play().catch(() => { spinner.classList.remove('show'); centerPlay.classList.add('show'); showHud('????????'); });";
         }
 
         var script = new StringBuilder(1400);
         script.Append("const hlsUrl = ").Append(encodedUrl).AppendLine(";");
-        // hls.min.js 已由 PlayerWindow 通过 AddScriptToExecuteOnDocumentCreatedAsync 注入，这里直接用 window.Hls。
+        // hls.min.js ?? PlayerWindow ?? AddScriptToExecuteOnDocumentCreatedAsync ???????? window.Hls?
         script.AppendLine("if (video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL')) {");
         script.AppendLine("    video.src = hlsUrl;");
-        script.AppendLine("    video.addEventListener('error', () => { spinner.classList.remove('show'); showError('视频加载失败: ' + (video.error ? video.error.code : '未知错误')); });");
-        script.AppendLine("    video.play().catch(() => { spinner.classList.remove('show'); centerPlay.classList.add('show'); showHud('点击屏幕开始播放'); });");
+        script.AppendLine("    video.addEventListener('error', () => { spinner.classList.remove('show'); showError('??????: ' + (video.error ? video.error.code : '????')); });");
+        script.AppendLine("    video.play().catch(() => { spinner.classList.remove('show'); centerPlay.classList.add('show'); showHud('????????'); });");
         script.AppendLine("} else if (window.Hls && window.Hls.isSupported()) {");
         script.AppendLine("    const hls = new window.Hls({ enableWorker: true, lowLatencyMode: false, backBufferLength: 30 });");
         script.AppendLine("    window.__hanimeHls = hls;");
@@ -818,18 +947,18 @@ window.addEventListener('beforeunload', () => { try { if (window.__hanimeHls) wi
         script.AppendLine("        if (!data || !data.fatal) return;");
         script.AppendLine("        if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 3) {");
         script.AppendLine("            hlsNetworkRetries++;");
-        script.AppendLine("            showHud('网络波动，正在恢复播放 (' + hlsNetworkRetries + '/3)');");
+        script.AppendLine("            showHud('??????????? (' + hlsNetworkRetries + '/3)');");
         script.AppendLine("            hls.startLoad();");
         script.AppendLine("            return;");
         script.AppendLine("        }");
         script.AppendLine("        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 2) {");
         script.AppendLine("            hlsMediaRetries++;");
-        script.AppendLine("            showHud('媒体解码异常，正在自动恢复...');");
+        script.AppendLine("            showHud('?????????????...');");
         script.AppendLine("            hls.recoverMediaError();");
         script.AppendLine("            return;");
         script.AppendLine("        }");
         script.AppendLine("        spinner.classList.remove('show');");
-        script.AppendLine("        showError('HLS 播放失败: ' + (data.details || data.type || '未知错误'));");
+        script.AppendLine("        showError('HLS ????: ' + (data.details || data.type || '????'));");
         script.AppendLine("        try { hls.destroy(); } catch {}");
         script.AppendLine("        if (window.__hanimeHls === hls) window.__hanimeHls = null;");
         script.AppendLine("    });");
@@ -837,8 +966,9 @@ window.addEventListener('beforeunload', () => { try { if (window.__hanimeHls) wi
         script.AppendLine("    hls.attachMedia(video);");
         script.AppendLine("} else {");
         script.AppendLine("    spinner.classList.remove('show');");
-        script.AppendLine("    showError('播放器脚本加载失败或当前环境不支持 HLS 播放。');");
+        script.AppendLine("    showError('????????????????? HLS ???');");
         script.AppendLine("}");
         return script.ToString();
     }
 }
+
