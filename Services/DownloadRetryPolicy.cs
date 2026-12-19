@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
 
 namespace Hanime1Downloader.CSharp.Services;
@@ -56,6 +57,10 @@ public sealed class DownloadRetryPolicy
         ExceptionDispatchInfo.Capture(lastException ?? new InvalidOperationException("下载重试没有得到结果。")).Throw();
         throw new InvalidOperationException();
     }
+
+    public static bool IsTlsConnectionReset(HttpRequestException exception) =>
+        exception.HttpRequestError == HttpRequestError.SecureConnectionError &&
+        exception.GetBaseException() is SocketException { SocketErrorCode: SocketError.ConnectionReset };
 
     public static bool ShouldRetry(Exception exception, CancellationToken cancellationToken = default)
     {

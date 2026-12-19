@@ -53,8 +53,6 @@ public partial class MainWindow
 
     private async Task LoadDetailsAsync(VideoSummary summary, bool isRetry = false)
     {
-        if (_apiClient is null) InitSessionWithoutCf();
-
         if (_isSearching)
         {
             return;
@@ -78,13 +76,6 @@ public partial class MainWindow
 
         try
         {
-            var apiClient = _apiClient;
-            if (apiClient is null)
-            {
-                StatusText.Text = "浏览会话尚未初始化。";
-                return;
-            }
-
             LogInfo("details", $"开始读取详情: {requestedVideoId}");
             var details = await GetOrLoadVideoDetailsAsync(requestedVideoId, cancellationToken: cancellationTokenSource.Token);
             if (cancellationTokenSource.IsCancellationRequested ||
@@ -155,11 +146,11 @@ public partial class MainWindow
                 return;
             }
 
-            SourcesSummaryText.Text = "当前会话失效，正在等待 Cloudflare 重验...";
+            SourcesSummaryText.Text = "正在等待站点验证…";
             bool restored;
             try
             {
-                restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", cancellationTokenSource.Token, ex);
+                restored = await EnsureVerifiedSessionAsync("读取详情需要站点验证，正在打开验证窗口…", cancellationTokenSource.Token, ex);
             }
             catch (OperationCanceledException) when (cancellationTokenSource.IsCancellationRequested || _isWindowClosing)
             {
@@ -336,11 +327,6 @@ public partial class MainWindow
 
     private async Task ShowVideoDetailsDialogAsync(VideoSummary summary)
     {
-        if (_apiClient is null)
-        {
-            InitSessionWithoutCf();
-        }
-
         var details = await GetOrLoadVideoDetailsAsync(summary.VideoId, GetActiveVideoDetailsLoadOptions());
         if (details is null)
         {
@@ -768,10 +754,11 @@ public partial class MainWindow
     private async Task<VideoDetails?> GetOrLoadVideoDetailsAsync(string videoId, VideoDetailsLoadOptions? requestedLoadOptions = null, CancellationToken cancellationToken = default, bool forceRefresh = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (string.IsNullOrWhiteSpace(videoId))
+        if (string.IsNullOrWhiteSpace(videoId) || !await WaitForSessionRestoreAsync(cancellationToken))
         {
             return null;
         }
+        if (_apiClient is null) InitSessionWithoutCf();
 
         var loadOptions = requestedLoadOptions ?? GetActiveVideoDetailsLoadOptions();
         var siteHost = SiteSessionContext.NormalizeHost(_settings.SiteHost);
@@ -923,11 +910,6 @@ public partial class MainWindow
     {
         try
         {
-            if (_apiClient is null)
-            {
-                InitSessionWithoutCf();
-            }
-
             // 播放只需要视频源：走 download 页轻量加载。
             var details = await GetOrLoadVideoDetailsAsync(summary.VideoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources);
             if (_isWindowClosing)

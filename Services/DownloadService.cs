@@ -101,10 +101,10 @@ public sealed partial class DownloadService
             };
         }
 
-        using var response = await SendWithRetryAsync(
-            () => CreateRequest(HttpMethod.Get, uri, 0, 0),
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
+        // MP4 的单字节探测只是提示。失败后直接进入正式下载，避免在同一节点先耗尽一轮重试。
+        using var request = CreateRequest(new MediaAttempt(uri), 0, 0);
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        ValidateHttpUrl(GetEffectiveRequestUri(response, uri).AbsoluteUri);
         if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
         {
             return new DownloadProbeResult
@@ -135,7 +135,8 @@ public sealed partial class DownloadService
         string? mediaType = null,
         CancellationToken cancellationToken = default,
         M3u8Playlist? preloadedPlaylist = null,
-        int targetQuality = 0)
+        int targetQuality = 0,
+        Func<CancellationToken, Task<Uri?>>? resolveAlternateMp4 = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
         var uri = ValidateHttpUrl(url);
@@ -156,17 +157,13 @@ public sealed partial class DownloadService
             return await DownloadHlsAsync(uri, finalPath, progress, cancellationToken, preloadedPlaylist, targetQuality);
         }
 
-        await _retryPolicy.ExecuteAsync(
+        await ExecuteMediaWithRetryAsync(uri,
             async (attempt, token) =>
             {
-                if (attempt > 1)
-                {
-                    progressMonitor.ReportRetry(attempt, _retryPolicy.MaxAttempts);
-                }
-                await DownloadSingleAttemptAsync(uri, tmpPath, progress, attempt, token);
+                await DownloadSingleAttemptAsync(attempt, tmpPath, progress, token);
                 return true;
             },
-            cancellationToken);
+            cancellationToken, progressMonitor, resolveAlternateMp4);
 
         // 本地重命名放在网络重试之外，避免目标文件冲突等确定性 IO 错误触发整片重下。
         cancellationToken.ThrowIfCancellationRequested();

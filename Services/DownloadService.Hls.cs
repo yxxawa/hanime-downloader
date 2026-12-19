@@ -206,10 +206,7 @@ public sealed partial class DownloadService
 
     private async Task<M3u8Playlist> LoadPlaylistAsync(Uri playlistUri, CancellationToken cancellationToken)
     {
-        var (bytes, effectiveUri) = await ReadResponseWithRetryAsync(
-            () => CreateRequest(HttpMethod.Get, playlistUri, null, null),
-            EnsurePlaylistResponse,
-            cancellationToken);
+        var (bytes, effectiveUri) = await ReadResponseWithRetryAsync(playlistUri, EnsurePlaylistResponse, cancellationToken);
         var content = Encoding.UTF8.GetString(bytes).TrimStart('﻿');
         // 相对变体、分片、密钥和初始化段都以实际返回播放列表的位置为基准。
         return M3u8PlaylistParser.Parse(content, ValidateHttpUrl(effectiveUri.AbsoluteUri));
@@ -267,9 +264,9 @@ public sealed partial class DownloadService
         Action<int> onBytesRead)
     {
         var uri = ValidateHttpUrl(segmentUri.AbsoluteUri);
-        return await _retryPolicy.ExecuteAsync(async (_, token) =>
+        return await ExecuteMediaWithRetryAsync(uri, async (attempt, token) =>
         {
-            using var request = CreateRequest(HttpMethod.Get, uri, null, null);
+            using var request = CreateRequest(attempt);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             ValidateHttpUrl(GetEffectiveRequestUri(response, uri).AbsoluteUri);
             response.EnsureSuccessStatusCode();
@@ -315,9 +312,9 @@ public sealed partial class DownloadService
         Action<int>? onBytesRead = null)
     {
         var validatedSegmentUri = ValidateHttpUrl(segmentUri.AbsoluteUri);
-        return await _retryPolicy.ExecuteAsync(async (_, token) =>
+        return await ExecuteMediaWithRetryAsync(validatedSegmentUri, async (attempt, token) =>
         {
-            using var request = CreateRequest(HttpMethod.Get, validatedSegmentUri,
+            using var request = CreateRequest(attempt,
                 byteRange is null ? null : byteRange.Offset ?? 0,
                 byteRange is null ? null : (byteRange.Offset ?? 0) + byteRange.Length - 1);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
@@ -400,10 +397,7 @@ public sealed partial class DownloadService
     private async Task<byte[]> DownloadKeyBytesAsync(Uri keyUri, CancellationToken cancellationToken)
     {
         var validatedKeyUri = ValidateHttpUrl(keyUri.AbsoluteUri);
-        var (bytes, _) = await ReadResponseWithRetryAsync(
-            () => CreateRequest(HttpMethod.Get, validatedKeyUri, null, null),
-            EnsureMediaResponse,
-            cancellationToken);
+        var (bytes, _) = await ReadResponseWithRetryAsync(validatedKeyUri, EnsureMediaResponse, cancellationToken);
         return bytes;
     }
 

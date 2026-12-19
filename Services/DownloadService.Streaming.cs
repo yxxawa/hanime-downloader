@@ -50,12 +50,12 @@ public sealed partial class DownloadService
     }
 
     // 必须重试整个正文读取，仅重试请求头无法恢复卡住的播放列表/分片/密钥。
-    private async Task<(byte[] Bytes, Uri EffectiveUri)> ReadResponseWithRetryAsync(Func<HttpRequestMessage> requestFactory,
+    private async Task<(byte[] Bytes, Uri EffectiveUri)> ReadResponseWithRetryAsync(Uri uri,
         Action<HttpResponseMessage> validateResponse, CancellationToken cancellationToken)
     {
-        return await _retryPolicy.ExecuteAsync(async (_, token) =>
+        return await ExecuteMediaWithRetryAsync(uri, async (attempt, token) =>
         {
-            using var request = requestFactory();
+            using var request = CreateRequest(attempt);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             var effectiveUri = ValidateHttpUrl(GetEffectiveRequestUri(response, request.RequestUri!).AbsoluteUri);
             response.EnsureSuccessStatusCode();
@@ -97,7 +97,7 @@ public sealed partial class DownloadService
             }
         }
 
-        public void ReportRetry(int attempt, int maxAttempts)
+        public void ReportRetry(int attempt, int maxAttempts, bool tlsReset)
         {
             lock (_sync)
             {
@@ -107,7 +107,9 @@ public sealed partial class DownloadService
                     BytesReceived = _latest.BytesReceived,
                     TotalBytes = _latest.TotalBytes,
                     IsWaitingForData = true,
-                    StatusText = $"网络中断，正在重试（{attempt}/{maxAttempts}）"
+                    StatusText = tlsReset
+                        ? $"TLS 握手被重置，正在重试（{attempt}/{maxAttempts}）"
+                        : $"网络中断，正在重试（{attempt}/{maxAttempts}）"
                 };
                 _target?.Report(_latest);
             }

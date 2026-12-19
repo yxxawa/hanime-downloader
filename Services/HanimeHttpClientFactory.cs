@@ -6,6 +6,8 @@ namespace Hanime1Downloader.CSharp.Services;
 
 public sealed class HanimeHttpClientFactory
 {
+    internal const string TlsResetHostKey = "Hanime.TlsResetHost";
+
     public HttpClient Create(IReadOnlyList<BrowserCookieRecord> cookies, string siteHost = "hanime1.me", string? browserVersion = null)
     {
         var bridge = new CookieSessionBridge(siteHost);
@@ -88,6 +90,12 @@ public sealed class HanimeHttpClientFactory
                 }
 
                 throw new HttpRequestException("重定向次数过多。");
+            }
+            catch (HttpRequestException ex) when (DownloadRetryPolicy.IsTlsConnectionReset(ex))
+            {
+                // 记录发生重置的实际跳转主机，不包含媒体路径或签名参数。
+                ex.Data[TlsResetHostKey] = currentRequest.RequestUri?.IdnHost;
+                throw;
             }
             finally
             {

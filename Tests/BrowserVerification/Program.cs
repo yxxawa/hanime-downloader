@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using Hanime1Downloader.CSharp.Models;
 using Hanime1Downloader.CSharp.Services;
 using Hanime1Downloader.CSharp.Views;
 using Microsoft.Web.WebView2.Core;
@@ -31,7 +32,13 @@ internal static partial class Program
     [STAThread]
     private static int Main()
     {
-        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        // CloudflareWindow uses the icon and title-bar styles from the application's compiled resources.
+        typeof(Application).GetField("_resourceAssembly", BindingFlags.NonPublic | BindingFlags.Static)!
+            .SetValue(null, typeof(CloudflareWindow).Assembly);
+        var app = new Hanime1Downloader.CSharp.App();
+        app.InitializeComponent();
+        typeof(Application).GetField("_startupUri", Private)!.SetValue(app, null);
+        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         app.Startup += async (_, _) =>
         {
             try { await RunAsync(); }
@@ -114,6 +121,15 @@ internal static partial class Program
             var html = _challengePage
                 ? "<html><title>Just a moment...</title><script>window._cf_chl_opt={};</script><body>Challenge</body></html>"
                 : "<html><title>Ready</title><body><a href='/watch?v=1'>Test</a></body></html>";
+            if (uri.PathAndQuery == "/download?v=42")
+            {
+                html = """
+                    <html><body><div>
+                      <a data-url="https://first.invalid/hd.mp4">1080p</a>
+                      <a data-url="https://alternate.invalid/video.mp4?x=1&amp;y=2">720p</a>
+                    </div></body></html>
+                    """;
+            }
             if (_holdImage) html = html.Replace("</body>", "<img src='/pending-image'></body>");
             e.Response = _core.Environment.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)), _responseStatus, _responseStatus == 200 ? "OK" : "Forbidden", "Content-Type: text/html\r\nCache-Control: no-store\r\n");
         };
@@ -209,6 +225,10 @@ internal static partial class Program
         acceptedProbe.SetResult(true);
         Check(await automatic.WaitAsync(TimeSpan.FromSeconds(3)), "automatic completion resumes once the original request is confirmed");
         Check(!Finish.IsEnabled, "completion disables the finish button to prevent duplicate submission");
+        var download = await new HanimeApiClient(_window).GetDetailsAsync("42",
+            VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources, forceRefresh: true).WaitAsync(TimeSpan.FromSeconds(8));
+        Check(download?.Sources.SingleOrDefault(source => source.Quality == 720)?.Url == "https://alternate.invalid/video.mp4?x=1&y=2",
+            "WebView2 can refresh the download page and retain the alternate MP4 quality and query parameters");
         await CheckPendingImageAsync();
         await CheckVerificationTargetAsync();
         await CheckDelayedCookieAsync();

@@ -48,7 +48,7 @@ public partial class MainWindow
 
     private async Task<string> RestoreStartupSessionAsync(CancellationToken cancellationToken)
     {
-        var startupStatus = "已启动，如遇访问问题请手动验证。";
+        var startupStatus = "已启动，需要验证时会自动提示。";
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -90,7 +90,7 @@ public partial class MainWindow
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // 搜索或手动验证接管会话，不再导入旧 Cookie 或重置客户端。
+            // 手动验证、切站或关闭窗口时停止启动恢复。
         }
         catch (Exception) when (cancellationToken.IsCancellationRequested)
         {
@@ -109,6 +109,31 @@ public partial class MainWindow
     {
         _startupSessionCancellation.Cancel();
         _cachedCookieImportCancellation?.Cancel();
+    }
+
+    // 普通请求只等待本次启动或切站的恢复工作。取消搜索、暂停队列仅取消各自的等待。
+    private async Task<bool> WaitForSessionRestoreAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_isWindowClosing) return false;
+        var site = _settings.SiteHost;
+        if (_startupSessionTask is { IsCompleted: false } startup &&
+            !_startupSessionCancellation.IsCancellationRequested &&
+            (File.Exists(GetCookieCacheFilePath()) || File.Exists(LegacyCookieCacheFilePath)))
+        {
+            // 首次使用没有本地缓存，保持首个请求可立即提示验证。
+            StatusText.Text = "正在恢复上次的站点会话，完成后将继续…";
+            await startup.WaitAsync(cancellationToken);
+        }
+
+        if (_cachedCookieImportTask is { IsCompleted: false } importing)
+        {
+            StatusText.Text = "正在准备当前站点的会话…";
+            await importing.WaitAsync(cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return !_isWindowClosing && string.Equals(site, _settings.SiteHost, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task StopBackgroundSessionWorkAsync(CancellationToken cancellationToken = default)

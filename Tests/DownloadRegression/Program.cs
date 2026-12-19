@@ -35,6 +35,7 @@ internal static partial class Program
             if (AppPaths.DataDirectory != Root) throw new InvalidOperationException("Test storage is not isolated.");
             CheckAtomicSave();
             CheckMp4Async().GetAwaiter().GetResult();
+            CheckTlsRetriesAsync().GetAwaiter().GetResult();
             CheckDiskSpaceAsync().GetAwaiter().GetResult();
             CheckHlsAsync().GetAwaiter().GetResult();
             CheckStreamingHlsAsync().GetAwaiter().GetResult();
@@ -287,10 +288,12 @@ internal static partial class Program
                 await CheckHlsHistoryAsync();
                 await CheckPauseAsync();
                 await CheckRecoveryFailureAsync();
+                await CheckTlsQueueAsync();
                 await CheckSharedVerificationAsync();
                 await CheckContextMenusAsync();
                 await CheckQueueDetailNamingAsync();
                 await CheckQueuePersistenceAsync();
+                await CheckStartupHandoffAsync();
                 await CheckPostRestartQueueVerificationAndConcurrencyAsync();
                 succeeded = true;
             }

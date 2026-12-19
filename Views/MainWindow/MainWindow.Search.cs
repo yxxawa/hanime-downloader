@@ -358,8 +358,8 @@ public partial class MainWindow
 
         try
         {
-            await StopBackgroundSessionWorkAsync(searchCts.Token);
-            if (_isWindowClosing || searchCts.IsCancellationRequested || requestVersion != Volatile.Read(ref _searchRequestVersion))
+            if (!await WaitForSessionRestoreAsync(searchCts.Token) ||
+                requestVersion != Volatile.Read(ref _searchRequestVersion))
             {
                 return;
             }
@@ -415,7 +415,7 @@ public partial class MainWindow
             bool restored;
             try
             {
-                restored = await EnsureVerifiedSessionAsync("检测到 Cloudflare 会话失效，正在自动打开验证窗口...", searchCts.Token, failure: ex);
+                restored = await EnsureVerifiedSessionAsync("搜索需要站点验证，正在打开验证窗口…", searchCts.Token, failure: ex);
             }
             catch (OperationCanceledException) when (searchCts.IsCancellationRequested || _isWindowClosing)
             {

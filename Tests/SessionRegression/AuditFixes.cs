@@ -63,6 +63,29 @@ internal static partial class Program
                 "video source URL is not double-HtmlDecoded");
         }
 
+        {
+            var routes = new List<string>();
+            var browser = Browser();
+            browser.PageHandler = (url, _) =>
+            {
+                routes.Add(url);
+                var html = routes.Count == 1
+                    ? "<a data-url='https://old.invalid/video.mp4'>720p</a>"
+                    : """
+                      <div><a data-url='https://large.invalid/video.mp4'>1080p</a>
+                      <a data-url='https://other.invalid/video.mp4?x=1&amp;y=2'>720p</a></div>
+                      """;
+                return Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult { Status = 200, Html = html });
+            };
+            var api = new HanimeApiClient(browser);
+            const VideoDetailsLoadOptions options = VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources;
+            await api.GetDetailsAsync("42", options);
+            var refreshed = await api.GetDetailsAsync("42", options, forceRefresh: true);
+            Check(routes.SequenceEqual(["download?v=42", "download?v=42"]) &&
+                  refreshed?.Sources.SingleOrDefault(s => s.Quality == 720)?.Url == "https://other.invalid/video.mp4?x=1&y=2",
+                "fresh download page keeps each button's own quality and signed URL when they share a parent");
+        }
+
         // H-10: Caller canceling while an in-flight fetch is still pending must not leave a poisoned faulted entry behind.
         {
             var gate = new TaskCompletionSource<BrowserFetchResult?>(TaskCreationOptions.RunContinuationsAsynchronously);

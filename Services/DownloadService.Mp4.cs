@@ -178,12 +178,12 @@ public sealed partial class DownloadService
     }
 
     private async Task DownloadSingleAttemptAsync(
-        Uri uri,
+        MediaAttempt attempt,
         string tmpPath,
         IProgress<DownloadProgressInfo>? progress,
-        int attempt,
         CancellationToken cancellationToken)
     {
+        var uri = attempt.Uri;
         var metadataPath = GetResumeMetadataPath(tmpPath);
         RejectReparsePoint(tmpPath);
         RejectReparsePoint(metadataPath);
@@ -192,14 +192,14 @@ public sealed partial class DownloadService
         var speedWindow = new SpeedWindow();
         var startedAt = DateTime.UtcNow;
 
-        AppLogger.Info("download", $"[attempt {attempt}] 下载: {uri} resume={resume is not null} existing={existingBytes}");
-        if (attempt == 1)
+        AppLogger.Info("download", $"[attempt {attempt.Number}] 下载节点={uri.Host} resume={resume is not null} existing={existingBytes}");
+        if (attempt.Number == 1)
         {
             ReportProgress(progress, speedWindow, resume is null ? 0 : existingBytes, resume?.TotalBytes, startedAt);
         }
 
         MediaWriteOutcome outcome;
-        using (var request = CreateRequest(HttpMethod.Get, uri, resume is null ? null : existingBytes, null))
+        using (var request = CreateRequest(attempt, resume is null ? null : existingBytes))
         {
             if (resume is not null)
             {
@@ -216,7 +216,7 @@ public sealed partial class DownloadService
                 AppLogger.Info("download", $"断点未通过校验，重新下载: {uri}");
                 response.Dispose();
                 TryDelete(metadataPath);
-                using var restart = CreateRequest(HttpMethod.Get, uri, null, null);
+                using var restart = CreateRequest(attempt);
                 using var restarted = await _httpClient.SendAsync(restart, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 ValidateHttpUrl(GetEffectiveRequestUri(restarted, uri).AbsoluteUri);
                 outcome = await WriteMediaResponseAsync(restarted, uri, tmpPath, metadataPath, 0, null, speedWindow, startedAt, progress, cancellationToken);
@@ -233,7 +233,7 @@ public sealed partial class DownloadService
         while (outcome.TotalBytes is long expectedTotal && outcome.BytesReceived < expectedTotal)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var chunkRequest = CreateRequest(HttpMethod.Get, uri, outcome.BytesReceived, null);
+            using var chunkRequest = CreateRequest(attempt, outcome.BytesReceived);
             if (outcome.ActiveResume is { } activeResume)
             {
                 chunkRequest.Headers.IfRange = new RangeConditionHeaderValue(EntityTagHeaderValue.Parse(activeResume.EntityTag));

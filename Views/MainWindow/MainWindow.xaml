@@ -966,7 +966,7 @@
                                        VerticalAlignment="Center"
                                        Foreground="{DynamicResource ThemeTextMutedBrush}"
                                        FontSize="11.5"
-                                       Text="请先完成 Cloudflare 验证。"
+                                       Text="正在检查站点会话…"
                                        TextWrapping="NoWrap"
                                        TextTrimming="CharacterEllipsis"
                                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
@@ -1539,6 +1539,7 @@
                                         <TextBlock Grid.Row="2"
                                                    Margin="0,6,0,0"
                                                    Text="{Binding QueueStatusText}"
+                                                   ToolTip="{Binding QueueStatusText}"
                                                    Foreground="{DynamicResource ThemeTextMutedBrush}"
                                                    FontSize="11.5"
                                                    TextWrapping="NoWrap"

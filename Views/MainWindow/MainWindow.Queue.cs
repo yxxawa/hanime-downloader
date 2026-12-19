@@ -603,7 +603,6 @@ public partial class MainWindow
         if (!CanEnqueueForSite(siteHost)) return null;
         try
         {
-            if (_apiClient is null) InitSessionWithoutCf();
             try
             {
                 return await GetOrLoadVideoDetailsAsync(videoId, QueueDetailsOptions);
@@ -723,12 +722,7 @@ public partial class MainWindow
     {
         cancellationToken.ThrowIfCancellationRequested();
         var operationId = CreateOperationId("queuesource");
-        if (_apiClient is null && !_isWindowClosing)
-        {
-            InitSessionWithoutCf();
-        }
-        var apiClient = _apiClient;
-        if (apiClient is null || string.IsNullOrWhiteSpace(item.VideoId))
+        if (_isWindowClosing || string.IsNullOrWhiteSpace(item.VideoId))
         {
             return null;
         }
@@ -854,62 +848,22 @@ public partial class MainWindow
 
         try
         {
-            // 重启后若后台启动会话尚未就绪，不要让 ResolveQueueItemSourceAsync 因 _apiClient == null 直接把任务判失败：
-            // 浏览器无有效 Cookie 时立即初始化会话，让首项直接触发验证弹窗并由验证流程接管取消后台启动；
-            // 浏览器已有有效 Cookie 时立即停止后台启动等待并同步 Cookie，直接开始下载。
-            if (_apiClient is null)
+            // 先完成启动恢复，再派发队列工作。等待期间允许整队暂停，不把等待中的任务记作失败。
+            var queueToken = _downloadQueueCancellationTokenSource.Token;
+            try
             {
-                var queueToken = _downloadQueueCancellationTokenSource.Token;
-                var browser = GetSessionWindow();
-                var hasCookies = false;
-                try
-                {
-                    hasCookies = await browser.HasValidSessionCookiesAsync(queueToken);
-                }
-                catch (OperationCanceledException) when (_isPauseRequested || _isWindowClosing || queueToken.IsCancellationRequested)
+                if (!await WaitForSessionRestoreAsync(queueToken))
                 {
                     ResetQueueRunSummaryState();
                     StatusText.Text = "下载队列已暂停。";
                     return;
                 }
-                catch
-                {
-                    hasCookies = false;
-                }
-
-                if (_isWindowClosing || _isPauseRequested)
-                {
-                    ResetQueueRunSummaryState();
-                    StatusText.Text = "下载队列已暂停。";
-                    return;
-                }
-
-                if (!hasCookies)
-                {
-                    if (_apiClient is null) InitSessionWithoutCf();
-                }
-                else
-                {
-                    try
-                    {
-                        await StopBackgroundSessionWorkAsync(queueToken);
-                    }
-                    catch (OperationCanceledException) when (_isPauseRequested || _isWindowClosing || queueToken.IsCancellationRequested)
-                    {
-                        ResetQueueRunSummaryState();
-                        StatusText.Text = "下载队列已暂停。";
-                        return;
-                    }
-
-                    if (_isWindowClosing || _isPauseRequested)
-                    {
-                        ResetQueueRunSummaryState();
-                        StatusText.Text = "下载队列已暂停。";
-                        return;
-                    }
-
-                    if (_apiClient is null) InitSessionWithoutCf(browser.Cookies, browser.BrowserVersion);
-                }
+            }
+            catch (OperationCanceledException) when (queueToken.IsCancellationRequested)
+            {
+                ResetQueueRunSummaryState();
+                StatusText.Text = "下载队列已暂停。";
+                return;
             }
 
             var maxConcurrentDownloads = Math.Clamp(_settings.MaxConcurrentDownloads, 1, 3);

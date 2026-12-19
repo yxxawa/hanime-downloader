@@ -32,6 +32,52 @@ public partial class MainWindow
         return new DownloadRetryPolicy(maxAttempts: Math.Clamp(_settings.MaxRetries + 1, 1, 9));
     }
 
+    private async Task<VideoSource?> FindAlternateMp4Async(string videoId, VideoSource original, CancellationToken token)
+    {
+        var api = _apiClient;
+        if (api is null || original.Quality <= 0) return null;
+        var current = new Uri(original.Url);
+
+        VideoSource? SelectAlternate(VideoDetails? details)
+        {
+            if (details is null) return null;
+            foreach (var candidate in details.Sources)
+            {
+                if (candidate.Quality != original.Quality || DownloadService.IsPlaylistMediaType(candidate.Type)) continue;
+                Uri uri;
+                try { uri = DownloadService.ValidateHttpUrl(candidate.Url); }
+                catch (ArgumentException) { continue; }
+                if (uri.Scheme == Uri.UriSchemeHttps && uri.Authority != current.Authority &&
+                    uri.AbsolutePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+            return null;
+        }
+
+        try
+        {
+            // 先复用播放页已有的同画质备用节点。轻量详情直接走下载页，避免命中播放页的详情缓存。
+            var watch = await GetOrLoadVideoDetailsAsync(videoId, QueueDetailsOptions, token);
+            var alternate = SelectAlternate(watch);
+            if (alternate is null)
+            {
+                var download = await api.GetDetailsAsync(videoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources,
+                    token, forceRefresh: true);
+                alternate = SelectAlternate(download);
+            }
+            token.ThrowIfCancellationRequested();
+            return ReferenceEquals(api, _apiClient) ? alternate : null;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            // 查找备用地址是可选操作，无法获取时继续原地址的协议兼容重试。
+            LogInfo("download", $"未能获取备用下载地址（{ex.GetType().Name}），继续尝试原节点。");
+            return null;
+        }
+    }
+
     private async Task<bool> DownloadSourceAsync(VideoSource source, string? title, CancellationToken cancellationToken = default, DownloadQueueItem? queueItem = null, bool isRetry = false)
     {
         if (_downloadService is null)
@@ -171,7 +217,20 @@ public partial class MainWindow
 
             try
             {
-                targetPath = await downloadService.DownloadAsync(source.Url, targetPath, progress, mediaType, cancellationToken, preloadedPlaylist, source.Quality);
+                async Task<Uri?> ResolveAlternateAsync(CancellationToken token)
+                {
+                    if (string.IsNullOrWhiteSpace(videoId)) return null;
+                    var alternate = await FindAlternateMp4Async(videoId, source, token);
+                    if (alternate is null) return null;
+                    source = alternate;
+                    if (queueItem is not null) queueItem.Url = alternate.Url;
+                    var uri = new Uri(alternate.Url);
+                    LogInfo("download", $"TLS 握手被重置，切换至同画质下载节点 {uri.IdnHost}。");
+                    return uri;
+                }
+
+                targetPath = await downloadService.DownloadAsync(source.Url, targetPath, progress, mediaType, cancellationToken,
+                    preloadedPlaylist, source.Quality, ResolveAlternateAsync);
             }
             finally
             {
@@ -239,6 +298,19 @@ public partial class MainWindow
             }
             StatusText.Text = $"下载失败: 磁盘空间不足（可用 {FormatBytes(ex.AvailableBytes)}，剩余下载约 {FormatBytes(ex.RemainingBytes)}，另需 64 MiB 余量）。";
             LogError("download", $"磁盘空间不足: {targetPath}");
+            return false;
+        }
+        catch (HttpRequestException ex) when (DownloadRetryPolicy.IsTlsConnectionReset(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            var host = ex.Data[HanimeHttpClientFactory.TlsResetHostKey] as string ?? new Uri(source.Url).IdnHost;
+            if (queueItem is not null)
+            {
+                SetQueueItemVisualState(queueItem, DownloadQueueState.Error, "失败", $"TLS 握手被重置 (10054) · {host}");
+                _queueRunCurrentProgress = 0;
+                UpdateQueueRuntimeSummaryUi();
+            }
+            StatusText.Text = $"与 {host} 的 TLS 握手被重置 (10054)，请检查该域名的代理分流或更换节点后重试。";
+            LogError("download", $"TLS 握手被重置 (10054)，主机={host}", ex);
             return false;
         }
         catch (Exception ex) when (IsCloudflareSessionError(ex) &&

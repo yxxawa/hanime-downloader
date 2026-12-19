@@ -310,7 +310,8 @@ public sealed partial class HanimeApiClient
         foreach (var node in dataUrlNodes)
         {
             var dataUrl = node.GetAttributeValue("data-url", string.Empty);
-            var quality = ParseQualityFromText(node.ParentNode?.InnerText ?? node.InnerText);
+            // 多个清晰度按钮可能共用父节点，优先使用当前按钮自己的标注。
+            var quality = ParseQualityFromText(node.InnerText) ?? ParseQualityFromText(node.ParentNode?.InnerText ?? string.Empty);
             AppendSource(sources, dataUrl, quality);
         }
 

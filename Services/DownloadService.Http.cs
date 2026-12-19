@@ -13,30 +13,57 @@ namespace Hanime1Downloader.CSharp.Services;
 public sealed partial class DownloadService
 {
 
-    private async Task<HttpResponseMessage> SendWithRetryAsync(
-        Func<HttpRequestMessage> requestFactory,
-        HttpCompletionOption completionOption,
-        CancellationToken cancellationToken)
+    private readonly record struct MediaAttempt(Uri Uri, int Number = 1, bool UseHttp11 = false);
+
+    private Task<T> ExecuteMediaWithRetryAsync<T>(
+        Uri uri, Func<MediaAttempt, CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken, DownloadProgressMonitor? progress = null,
+        Func<CancellationToken, Task<Uri?>>? resolveAlternateMp4 = null)
     {
-        return await _retryPolicy.ExecuteAsync(async (_, token) =>
+        // 每个 MP4、播放列表或分片独立记录兼容状态，不修改并发任务共享的 HttpClient。
+        var retryAfterReset = false;
+        var useHttp11 = false;
+        return _retryPolicy.ExecuteAsync(async (number, token) =>
         {
-            using var request = requestFactory();
-            var response = await _httpClient.SendAsync(request, completionOption, token);
-            ValidateHttpUrl(GetEffectiveRequestUri(response, request.RequestUri!).AbsoluteUri);
-            if (DownloadRetryPolicy.IsTransientStatus(response.StatusCode))
+            if (number > 1)
+                progress?.ReportRetry(number, _retryPolicy.MaxAttempts, retryAfterReset);
+
+            if (retryAfterReset)
             {
-                var statusCode = response.StatusCode;
-                response.Dispose();
-                throw new HttpRequestException($"媒体服务器返回 {(int)statusCode}。", null, statusCode);
+                retryAfterReset = false;
+                var resolver = resolveAlternateMp4;
+                resolveAlternateMp4 = null;
+                var alternate = resolver is null ? null : await resolver(token);
+                token.ThrowIfCancellationRequested();
+                var next = alternate is null ? uri : ValidateHttpUrl(alternate.AbsoluteUri);
+                // 新节点重新协商。同一节点握手被重置时，只在客户端允许降级时尝试 HTTP/1.1。
+                useHttp11 = !useHttp11 && next.Authority == uri.Authority &&
+                    _httpClient.DefaultRequestVersion == HttpVersion.Version20 &&
+                    _httpClient.DefaultVersionPolicy == HttpVersionPolicy.RequestVersionOrLower;
+                uri = next;
             }
 
-            return response;
+            try
+            {
+                return await operation(new MediaAttempt(uri, number, useHttp11), token);
+            }
+            catch (HttpRequestException ex) when (DownloadRetryPolicy.IsTlsConnectionReset(ex))
+            {
+                token.ThrowIfCancellationRequested();
+                retryAfterReset = true;
+                throw;
+            }
         }, cancellationToken);
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri, long? rangeFrom, long? rangeTo)
+    private HttpRequestMessage CreateRequest(MediaAttempt attempt, long? rangeFrom = null, long? rangeTo = null)
     {
-        var request = new HttpRequestMessage(method, uri);
+        // SendAsync 不会将客户端的默认版本和协商策略复制到手动创建的请求。
+        var request = new HttpRequestMessage(HttpMethod.Get, attempt.Uri)
+        {
+            Version = attempt.UseHttp11 ? HttpVersion.Version11 : _httpClient.DefaultRequestVersion,
+            VersionPolicy = _httpClient.DefaultVersionPolicy
+        };
         request.Headers.Referrer = _referrer;
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
         if (rangeFrom.HasValue || rangeTo.HasValue)
