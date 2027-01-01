@@ -55,14 +55,18 @@ public partial class MainWindow
     {
         if (_isSearching)
         {
+            _keepAuthorPageOnNextDetailsLoad = false;
             return;
         }
 
         if (string.Equals(_currentDetailsVideoId, summary.VideoId, StringComparison.OrdinalIgnoreCase))
         {
+            _keepAuthorPageOnNextDetailsLoad = false;
             return;
         }
 
+        _preserveAuthorPageForCurrentLoad = _keepAuthorPageOnNextDetailsLoad;
+        _keepAuthorPageOnNextDetailsLoad = false;
         CancelPendingDetailsLoad();
         var cancellationTokenSource = new CancellationTokenSource();
         _detailsLoadCancellationTokenSource = cancellationTokenSource;
@@ -204,7 +208,8 @@ public partial class MainWindow
     {
         return ResultsList.SelectedItem as VideoSummary
             ?? FavoritesList.SelectedItem as VideoSummary
-            ?? RelatedList.SelectedItem as VideoSummary;
+            ?? RelatedList.SelectedItem as VideoSummary
+            ?? AuthorVideosList.SelectedItem as VideoSummary;
     }
 
     private void CancelPendingDetailsLoad()
@@ -278,17 +283,28 @@ public partial class MainWindow
 
     private void ResetDetailsView(string titleText = "请选择左侧视频查看详情。")
     {
+        StopInlinePlayback(showCover: true);
         _currentDetails = null;
         _currentDetailsVideoId = null;
+        if (!_preserveAuthorPageForCurrentLoad)
+        {
+            ResetAuthorVideosForDetails();
+        }
+        ResetHeroCover(titleText.Contains("正在", StringComparison.Ordinal) ? "正在读取视频封面…" : "选择左侧视频后在此预览");
         UpdateCurrentDetailsDownloadedBadge();
         TitleText.Text = titleText;
         UploadDateText.Text = "-";
         LikesText.Text = "-";
         ViewsText.Text = "-";
         DurationText.Text = "-";
-        TagsText.Text = "-";
+        TagsItems.ItemsSource = null;
+        TagsItems.Visibility = Visibility.Collapsed;
+        TagsEmptyText.Visibility = Visibility.Visible;
         UrlText.Text = string.Empty;
         RelatedList.ItemsSource = null;
+        UpdateVideoSelectionUi();
+        RelatedEmptyText.Visibility = Visibility.Visible;
+        RelatedEmptyText.Text = "选择视频后显示相关推荐";
         SourcesSummaryText.Text = "未加载视频源";
         SourcesList.ItemsSource = null;
         SourcesList.SelectedItem = null;
@@ -304,25 +320,51 @@ public partial class MainWindow
         _currentDetails = details;
         _currentDetailsVideoId = details.VideoId;
         TitleText.Text = SimplifiedChineseConverter.ToSimplified(details.Title);
+        var authorName = !string.IsNullOrWhiteSpace(details.AuthorQueryName)
+            ? details.AuthorQueryName.Trim()
+            : !string.IsNullOrWhiteSpace(details.AuthorName)
+                ? details.AuthorName.Trim()
+                : DownloadNaming.InferAuthor(details.Title);
+        details.AuthorQueryName = authorName;
+        details.AuthorName = SimplifiedChineseConverter.ToSimplified(authorName);
+        var keepAuthorPage = _preserveAuthorPageForCurrentLoad &&
+                             _hasAuthorVideosLoaded &&
+                             String.Equals(_loadedAuthorName, authorName, StringComparison.OrdinalIgnoreCase);
+        if (!keepAuthorPage)
+        {
+            ApplyAuthorForDetails(authorName);
+        }
         UploadDateText.Text = string.IsNullOrWhiteSpace(details.UploadDate) ? "-" : SimplifiedChineseConverter.ToSimplified(details.UploadDate);
         LikesText.Text = string.IsNullOrWhiteSpace(details.Likes) ? "-" : SimplifiedChineseConverter.ToSimplified(details.Likes);
         ViewsText.Text = string.IsNullOrWhiteSpace(details.Views) ? "-" : SimplifiedChineseConverter.ToSimplified(details.Views);
         DurationText.Text = string.IsNullOrWhiteSpace(details.Duration) ? "-" : SimplifiedChineseConverter.ToSimplified(details.Duration);
-        TagsText.Text = details.Tags.Count == 0 ? "-" : string.Join(" / ", details.Tags.Select(SimplifiedChineseConverter.ToSimplified));
+        var tagLinks = details.Tags
+            .Where(tag => !string.IsNullOrWhiteSpace(tag))
+            .Select(tag => new TagLink(SimplifiedChineseConverter.ToSimplified(tag), tag))
+            .ToList();
+        TagsItems.ItemsSource = tagLinks;
+        TagsItems.Visibility = tagLinks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        TagsEmptyText.Visibility = tagLinks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UrlText.Text = details.Url;
         RelatedList.ItemsSource = details.RelatedVideos;
+        UpdateVideoSelectionUi();
         ApplyDownloadedFlags(details.RelatedVideos);
+        RelatedEmptyText.Text = "暂无相关视频";
+        RelatedEmptyText.Visibility = details.RelatedVideos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateCurrentDetailsDownloadedBadge();
-        PrimeThumbnails(details.RelatedVideos);
+        PrimeCardThumbnails(details.RelatedVideos);
+        _ = LoadHeroCoverAsync(details);
         SourcesSummaryText.Text = BuildSourcesSummaryText(details);
         SourcesList.ItemsSource = details.Sources;
         SourcesList.SelectedItem = details.Sources.FirstOrDefault();
+        HeroPlayButton.IsEnabled = details.Sources.Count > 0;
         ViewDescriptionButton.IsEnabled = !string.IsNullOrWhiteSpace(details.Description);
         PreviewCoverButton.IsEnabled = !string.IsNullOrWhiteSpace(details.CoverUrl);
         CopyUrlButton.IsEnabled = !string.IsNullOrWhiteSpace(details.Url);
         OpenVideoPageButton.IsEnabled = !string.IsNullOrWhiteSpace(details.Url);
         UpdateFavoriteButtonState(details.VideoId);
         ApplyVideoDetailsVisibility();
+        _preserveAuthorPageForCurrentLoad = false;
     }
 
     private async Task ShowVideoDetailsDialogAsync(VideoSummary summary)
@@ -544,15 +586,14 @@ public partial class MainWindow
         ViewsText.Visibility = _settings.VideoDetailsVisibility.Views ? Visibility.Visible : Visibility.Collapsed;
         DurationLabel.Visibility = _settings.VideoDetailsVisibility.Duration ? Visibility.Visible : Visibility.Collapsed;
         DurationText.Visibility = _settings.VideoDetailsVisibility.Duration ? Visibility.Visible : Visibility.Collapsed;
-        TagsLabel.Visibility = _settings.VideoDetailsVisibility.Tags ? Visibility.Visible : Visibility.Collapsed;
-        TagsText.Visibility = _settings.VideoDetailsVisibility.Tags ? Visibility.Visible : Visibility.Collapsed;
+        TagsSection.Visibility = _settings.VideoDetailsVisibility.Tags ? Visibility.Visible : Visibility.Collapsed;
         PreviewCoverButton.Visibility = _settings.VideoDetailsVisibility.Cover ? Visibility.Visible : Visibility.Collapsed;
         var showRelated = _settings.VideoDetailsVisibility.RelatedVideos;
-        RelatedList.Visibility = showRelated ? Visibility.Visible : Visibility.Collapsed;
-        RelatedVideosSection.Visibility = showRelated ? Visibility.Visible : Visibility.Collapsed;
-        RelatedVideosRow.Height = showRelated ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
-        RelatedVideosRow.MinHeight = showRelated ? 96 : 0;
-        VideoSourcesRow.Height = showRelated ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        RelatedVideosTab.Visibility = showRelated ? Visibility.Visible : Visibility.Collapsed;
+        if (!showRelated && ReferenceEquals(LeftTabControl.SelectedItem, RelatedVideosTab))
+        {
+            LeftTabControl.SelectedItem = ResultsTab;
+        }
     }
 
     private string BuildSourcesSummaryText(VideoDetails details)
@@ -910,46 +951,24 @@ public partial class MainWindow
     {
         try
         {
-            // 播放只需要视频源：走 download 页轻量加载。
-            var details = await GetOrLoadVideoDetailsAsync(summary.VideoId, VideoDetailsLoadOptions.Basic | VideoDetailsLoadOptions.Sources);
+            if (!string.Equals(_currentDetailsVideoId, summary.VideoId, StringComparison.OrdinalIgnoreCase))
+            {
+                await LoadDetailsAsync(summary);
+            }
+
             if (_isWindowClosing)
             {
                 return;
             }
-            if (details is null)
+
+            if (_currentDetails is null ||
+                !string.Equals(_currentDetails.VideoId, summary.VideoId, StringComparison.OrdinalIgnoreCase))
             {
                 StatusText.Text = "读取详情失败。";
                 return;
             }
 
-            var source = SelectSourceByQuality(details.Sources);
-            if (source is null)
-            {
-                StatusText.Text = "当前详情没有可用视频源。";
-                return;
-            }
-
-            var title = details.Title;
-            StatusText.Text = $"正在打开播放窗口: {title} ({source.QualityText})";
-            var player = new Views.PlayerWindow(_settings, SavePlayerSettingsSafely) { Owner = this };
-            await player.OpenAsync(title, source.Url, source.Type, details.VideoId);
-            if (_isWindowClosing)
-            {
-                return;
-            }
-
-            try
-            {
-                SaveSettings();
-            }
-            catch (Exception ex)
-            {
-                LogError("player", "保存播放器窗口设置失败", ex);
-                StatusText.Text = $"正在播放: {title} ({source.QualityText})，但播放器设置保存失败。";
-                return;
-            }
-
-            StatusText.Text = $"正在播放: {title} ({source.QualityText})";
+            await PlayCurrentDetailsInlineAsync();
         }
         catch (Exception ex)
         {
@@ -971,26 +990,7 @@ public partial class MainWindow
         {
             var title = _currentDetails?.Title ?? GetSelectedVideoSummary()?.Title ?? source.QualityText;
             var videoId = _currentDetailsVideoId;
-            StatusText.Text = $"正在打开播放窗口: {title} ({source.QualityText})";
-            var player = new Views.PlayerWindow(_settings, SavePlayerSettingsSafely) { Owner = this };
-            await player.OpenAsync(title, source.Url, source.Type, videoId);
-            if (_isWindowClosing)
-            {
-                return;
-            }
-
-            try
-            {
-                SaveSettings();
-            }
-            catch (Exception ex)
-            {
-                LogError("player", "保存播放器窗口设置失败", ex);
-                StatusText.Text = $"正在播放: {title} ({source.QualityText})，但播放器设置保存失败。";
-                return;
-            }
-
-            StatusText.Text = $"正在播放: {title} ({source.QualityText})";
+            await PlayInlineSourceAsync(source, title, videoId);
         }
         catch (Exception ex)
         {

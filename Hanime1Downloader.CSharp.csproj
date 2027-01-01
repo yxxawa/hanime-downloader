@@ -10,14 +10,14 @@
     <SelfContained>false</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <!-- ?????????? exe????????? .xml / .pdb ??? -->
+    <!-- 发布目录只保留单文件 exe：不复制依赖附带的 .xml / .pdb 等文件 -->
     <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
     <CopyDebugSymbolFilesFromPackages>false</CopyDebugSymbolFilesFromPackages>
     <CopyDocumentationFilesFromPackages>false</CopyDocumentationFilesFromPackages>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>5.1.6</Version>
-    <InformationalVersion>5.1.6</InformationalVersion>
+    <Version>5.1.6.1</Version>
+    <InformationalVersion>5.1.6.1</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
@@ -41,8 +41,3 @@
 
 
 </Project>
-
-
-
-
-

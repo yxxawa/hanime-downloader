@@ -292,6 +292,7 @@ internal static partial class Program
                       <script type="application/ld+json">{"@type":"VideoObject","duration":"PT3M45S"}</script>
                     </head><body>
                       <div id="shareBtn-title">Demo Video</div>
+                      <div id="video-artist-name">[Traditional] 無碼作者</div>
                       <div class="video-description-panel">2026-12-06 觀看次數：2.7萬次</div>
                       <button id="video-like-btn"><i class="material-icons">thumb_up</i><span>98% (285)</span></button>
                       <div class="related-watch-wrap"><a href="/watch?v=999999"><div class="card-mobile-duration">59:59</div><div class="home-rows-videos-title">Other</div></a></div>
@@ -304,8 +305,21 @@ internal static partial class Program
                 "Likes parser strips Material Icons thumb_up ligature element");
             Check(details is not null && details.Duration == "03:45",
                 "Watch duration parser extracts JSON-LD ISO-8601 duration instead of unrelated related-card duration");
+            Check(details is not null && details.AuthorName == "[Traditional] 无码作者" &&
+                  details.AuthorQueryName == "[Traditional] 無碼作者",
+                "Watch parser reads the author for display while preserving the original site search term");
             Check(details is not null && details.RelatedVideos.Count == 1 && details.RelatedVideos[0].Duration == "59:59",
                 "Related video summary preserves its own card duration");
+
+            b.PageHandler = (_, _) => Task.FromResult<BrowserFetchResult?>(new BrowserFetchResult
+            {
+                Status = 200,
+                Url = "https://hanime1.me/watch?v=409643",
+                Html = "<html><body><div id='shareBtn-title'>[Fallback Studio] Prefix Artist Video</div></body></html>"
+            });
+            var fallbackAuthor = await api.GetDetailsAsync("409643", VideoDetailsLoadOptions.Basic);
+            Check(fallbackAuthor is not null && fallbackAuthor.AuthorName == "Fallback Studio",
+                "Author falls back to the existing bracket/title prefix rule when the site author header is absent");
 
             // Plain text thumb_up fallback and unrelated card duration rejection when JSON-LD is absent.
             var docNoDuration = new HtmlAgilityPack.HtmlDocument();

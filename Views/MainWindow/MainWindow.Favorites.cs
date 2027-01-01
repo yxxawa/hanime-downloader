@@ -184,6 +184,8 @@ public partial class MainWindow
             {
                 ResultsList.SelectedItem = null;
                 HistoryList.SelectedItem = null;
+                RelatedList.SelectedItem = null;
+                AuthorVideosList.SelectedItem = null;
                 await LoadDetailsAsync(summary);
             }
         }

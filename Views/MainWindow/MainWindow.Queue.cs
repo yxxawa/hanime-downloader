@@ -173,6 +173,7 @@ public partial class MainWindow
 
             NotifyDownloadQueueChanged();
             UpdateDownloadQueueControlUi();
+            LeftTabControl.SelectedItem = DownloadQueueTab;
             StatusText.Text = _isDownloadingQueue
                 ? "已加入下载队列。"
                 : (startImmediately ? "已加入下载队列并开始下载。" : "已加入下载队列。");
@@ -525,7 +526,14 @@ public partial class MainWindow
         }
     }
 
-    private async Task QueueVideosForDownloadAsync(IEnumerable<VideoSummary> videos, bool startImmediately = false)
+    private Task QueueVideosForDownloadAsync(IEnumerable<VideoSummary> videos, bool startImmediately = false) =>
+        QueueVideosForDownloadCoreAsync(videos, startImmediately, forceHighestQuality: false);
+
+    /// <summary>左侧网格“下载所选”专用：批量入队并启动，且每个任务都强制选择其可用源中画质最高的一项。</summary>
+    private Task QueueVideosForDownloadAtHighestQualityAsync(IEnumerable<VideoSummary> videos) =>
+        QueueVideosForDownloadCoreAsync(videos, startImmediately: true, forceHighestQuality: true);
+
+    private async Task QueueVideosForDownloadCoreAsync(IEnumerable<VideoSummary> videos, bool startImmediately, bool forceHighestQuality)
     {
         var selection = videos.Where(video => !string.IsNullOrWhiteSpace(video.VideoId))
             .DistinctBy(video => video.VideoId, StringComparer.OrdinalIgnoreCase).ToList();
@@ -569,7 +577,7 @@ public partial class MainWindow
                 continue;
             }
             if (_historyVideoIds.Contains(video.VideoId)) alreadyInHistory++;
-            var queued = CreateQueueItem(details, SelectSourceByQuality(details.Sources), rule, namingTime);
+            var queued = CreateQueueItem(details, SelectSourceByQuality(details.Sources, forceHighestQuality), rule, namingTime);
             _downloadQueue.Add(queued);
             selectedJobs.Add(queued);
             added++;
@@ -590,6 +598,10 @@ public partial class MainWindow
         if (message.Length == 0 && selectedJobs.Count == 0)
             message = startImmediately ? "所选视频没有可启动的队列项。失败项请在队列中重试。" : "所选视频已在下载队列中。";
         if (message.Length > 0) StatusText.Text = message;
+        if (added > 0 || (startImmediately && selectedJobs.Count > 0))
+        {
+            LeftTabControl.SelectedItem = DownloadQueueTab;
+        }
 
         if (startImmediately && selectedJobs.Count > 0 && !_isDownloadingQueue && CanEnqueueForSite(siteHost))
             await StartQueueDownloadAsync(selectedJobs);
@@ -695,9 +707,10 @@ public partial class MainWindow
         StatusText.Text = saved ? $"已为 {items.Count} 个选中视频设置命名规则，其他视频不变。" : "命名已更新，但保存队列失败。";
     }
 
-    private VideoSource? SelectSourceByQuality(IReadOnlyList<VideoSource>? sources)
+    private VideoSource? SelectSourceByQuality(IReadOnlyList<VideoSource>? sources, bool forceHighestQuality = false)
     {
         if (sources is null || sources.Count == 0) return null;
+        if (forceHighestQuality) return sources.OrderByDescending(s => s.Quality).First();
         return _settings.DefaultQuality switch
         {
             "lowest" => sources.OrderBy(s => s.Quality).First(),

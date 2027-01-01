@@ -16,6 +16,8 @@
     <Compile Include="../../Services/M3u8PlaylistParser.cs" />
     <Compile Include="../../Services/VideoDurationProber.cs" />
     <Compile Include="../../Services/VideoLinkParser.cs" />
+    <Compile Include="../../Services/DownloadNaming.cs" />
+    <Compile Include="../../Services/DownloadPathGuard.cs" />
     <Compile Include="../../Models/BrowserCookieRecord.cs" />
     <Compile Include="../../Models/BrowserFetchResult.cs" />
     <Compile Include="../../Models/Video*.cs" Exclude="../../Models/VideoDetailsLoadPolicy.cs" />

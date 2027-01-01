@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Windows;
 using Hanime1Downloader.CSharp.Services;
 
@@ -34,6 +34,12 @@ public sealed class AppSettings
     public double? WindowWidth { get; set; }
     public double? WindowHeight { get; set; }
     public WindowState WindowState { get; set; } = WindowState.Normal;
+    /// <summary>左右两栏在可分配宽度中的比例（左栏占比），由栏间分隔条拖动保存。</summary>
+    public double WorkspaceLeftRatio { get; set; } = 0.32;
+    /// <summary>右侧上方视频/信息区与下方视频源区的比例（下方占比），由水平分隔条拖动保存。</summary>
+    public double RightBottomRatio { get; set; } = 0.16;
+    /// <summary>左侧视频结果每行数量（2–6）；同时决定卡片宽度，底部鼠标拖动条实时调整并保存。</summary>
+    public int LeftVideoColumns { get; set; } = 4;
     /// <summary>点击更新弹窗左下角「不再提示」时记录的当前版本号；本版本启动时跳过主动更新检测，仍可在设置中手动检测。</summary>
     public string? IgnoredStartupUpdateVersion { get; set; }
 

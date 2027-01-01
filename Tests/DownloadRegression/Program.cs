@@ -289,12 +289,24 @@ internal static partial class Program
                 await CheckPauseAsync();
                 await CheckRecoveryFailureAsync();
                 await CheckTlsQueueAsync();
-                await CheckSharedVerificationAsync();
+                var skipWebView2 = Environment.GetEnvironmentVariable("HANIME_SKIP_WEBVIEW2_TESTS") == "1";
+                if (skipWebView2)
+                {
+                    Console.WriteLine("SKIP: WebView2-backed verification integration checks (HANIME_SKIP_WEBVIEW2_TESTS=1).");
+                }
+                else
+                {
+                    await CheckSharedVerificationAsync();
+                }
                 await CheckContextMenusAsync();
+                await CheckBulkSelectedQueueingAsync();
                 await CheckQueueDetailNamingAsync();
                 await CheckQueuePersistenceAsync();
                 await CheckStartupHandoffAsync();
-                await CheckPostRestartQueueVerificationAndConcurrencyAsync();
+                if (!skipWebView2)
+                {
+                    await CheckPostRestartQueueVerificationAndConcurrencyAsync();
+                }
                 succeeded = true;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }

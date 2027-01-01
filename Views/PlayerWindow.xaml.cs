@@ -109,8 +109,8 @@ public partial class PlayerWindow : Window
             return;
         }
 
-        Title = string.IsNullOrWhiteSpace(title) ? "??" : $"?? - {title}";
-        TitleText.Text = string.IsNullOrWhiteSpace(title) ? "???????..." : title;
+        Title = string.IsNullOrWhiteSpace(title) ? "播放" : $"播放 - {title}";
+        TitleText.Text = string.IsNullOrWhiteSpace(title) ? "正在加载播放器..." : title;
         var isHls = PlayerPageBuilder.IsHls(type, videoUrl);
         FormatBadgeText.Text = isHls ? "HLS" : "MP4";
         FormatBadge.Visibility = Visibility.Visible;
@@ -152,7 +152,7 @@ public partial class PlayerWindow : Window
             Browser.CoreWebView2.WebMessageReceived += OnPlayerWebMessageReceived;
             _webMessageHandlerAttached = true;
             _isBrowserReady = true;
-            // hls.min.js ????????????????????? 543KB ?? JSON ????? HTML ? eval?
+            // hls.min.js 只在文档创建时注入一次：旧实现每次播放都把 543KB 脚本 JSON 转义后塞进 HTML 再 eval。
             await Browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(HlsScript.Value);
             if (_isClosed || Browser.CoreWebView2 is null)
             {
@@ -178,7 +178,7 @@ public partial class PlayerWindow : Window
 
         var page = PlayerPageBuilder.Build(title, videoUrl, type, restoredPosition, _settings.PlayerWindow.Volume);
         Browser.NavigateToString(page);
-        TitleText.Text = string.IsNullOrWhiteSpace(title) ? "??" : title;
+        TitleText.Text = string.IsNullOrWhiteSpace(title) ? "播放" : title;
     }
 
     private void OnPlayerWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -220,7 +220,7 @@ public partial class PlayerWindow : Window
         }
         catch
         {
-            // ?????????????
+            // 忽略异常消息，不影响播放。
         }
     }
 
@@ -249,8 +249,7 @@ public partial class PlayerWindow : Window
             ResizeMode = ResizeMode.NoResize;
             WindowStyle = WindowStyle.None;
             RootLayout.Margin = new Thickness(0);
-            // WPF ? Maximized ???????????????????????
-            // ??????????????? MonitorRect???????????
+            // 直接使用当前显示器的完整边界进入全屏，避免 WPF Maximized 受工作区/任务栏边界影响。
             WindowState = WindowState.Normal;
             if (!SetFullscreenBounds())
             {
@@ -319,7 +318,7 @@ public partial class PlayerWindow : Window
     private void PinButton_OnChanged(object sender, RoutedEventArgs e)
     {
         Topmost = PinButton.IsChecked == true;
-        PinButtonLabel.Text = Topmost ? "???" : "??";
+        PinButtonLabel.Text = Topmost ? "已置顶" : "置顶";
     }
 
     private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
@@ -369,7 +368,7 @@ public partial class PlayerWindow : Window
         var state = _settings.PlayerWindow;
         Width = double.IsFinite(state.Width) && state.Width > MinWidth ? state.Width : Width;
         Height = double.IsFinite(state.Height) && state.Height > MinHeight ? state.Height : Height;
-        // ???????????????????????????????
+        // 恢复位置前做屏幕边界校验：显示器变更后不在可见范围则保持居中。
         if (state.Left.HasValue && state.Top.HasValue && double.IsFinite(state.Left.Value) && double.IsFinite(state.Top.Value))
         {
             var virtualBounds = new Rect(
@@ -385,7 +384,7 @@ public partial class PlayerWindow : Window
             }
         }
 
-        // ShowInTaskbar="False" ????? Minimized???????????????
+        // ShowInTaskbar="False" 下绝不恢复 Minimized，防止新打开的播放器直接隐身。
         WindowState = state.WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
         _positionSaveTimer.Start();
     }
@@ -400,7 +399,7 @@ public partial class PlayerWindow : Window
 
         var state = _settings.PlayerWindow;
         var effectiveState = _isFullscreen ? _preFullscreenState : WindowState;
-        // ???? Minimized????????????????????
+        // 不持久化 Minimized，避免无任务栏图标窗口下次启动直接隐藏。
         state.WindowState = effectiveState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
 
         var width = effectiveState == WindowState.Normal && !_isFullscreen ? Width : RestoreBounds.Width;
@@ -413,7 +412,7 @@ public partial class PlayerWindow : Window
         state.Left = double.IsFinite(left) ? left : null;
         state.Top = double.IsFinite(top) ? top : null;
 
-        // ??????????????????????? StopPlayback/Dispose ???????????
+        // 同步写入最新已知播放进度与音量（避免异步脚本与 StopPlayback/Dispose 竞争导致误清空进度）。
         if (_hasValidPlaybackState)
         {
             ApplyPlaybackPositionSnapshot(_lastKnownPosition, _lastKnownDuration, _lastKnownVolume);
@@ -434,7 +433,7 @@ public partial class PlayerWindow : Window
         StopPlayback();
     }
 
-    /// <summary>????????????????????????????????????????????????</summary>
+    /// <summary>兜底定时取回播放位置与音量（仅在视频元数据已就绪且续播跳转完成后写入，绝不因加载慢而误删断点）。</summary>
     private async Task SavePlaybackPositionAsync()
     {
         if (_isClosed || !_isBrowserReady || Browser.CoreWebView2 is null)
@@ -493,7 +492,7 @@ public partial class PlayerWindow : Window
         var state = _settings.PlayerWindow;
         if (!string.IsNullOrWhiteSpace(_videoId))
         {
-            // ?????????????????????????? duration ????? > 3s ?????
+            // 播到接近结尾视为已看完：移除记录，下次从头播放；只有 duration 有效或进度 > 3s 时才更新。
             if (seconds > 3 && (duration <= 0 || seconds < duration - 10))
             {
                 state.PlaybackPositions[_videoId] = seconds;
@@ -511,7 +510,7 @@ public partial class PlayerWindow : Window
         }
     }
 
-    /// <summary>?????????? 500 ?????????</summary>
+    /// <summary>播放进度表只保留最近 500 条，避免无限增长。</summary>
     private static void TrimPlaybackPositions(PlayerWindowSettings state)
     {
         const int maxEntries = 500;
@@ -617,13 +616,13 @@ public partial class PlayerWindow : Window
             return;
         }
 
-        CopyLinkLabel.Text = "???";
+        CopyLinkLabel.Text = "已复制";
         try
         {
             await Task.Delay(1600, token);
             if (!_isClosed)
             {
-                CopyLinkLabel.Text = "????";
+                CopyLinkLabel.Text = "复制链接";
             }
         }
         catch (OperationCanceledException)
@@ -631,4 +630,3 @@ public partial class PlayerWindow : Window
         }
     }
 }
-
