@@ -99,6 +99,17 @@ public sealed partial class HanimeApiClient
             LoadOptions = loadOptions
         };
 
+        // 作者在播放页头部（#video-artist-name）独立展示，不以加载选项为条件。
+        // 解析不到时沿用项目已有的 [作者] / 【作者】 标题前缀规则，确保作者区与作者作品页有可用的检索词。
+        var artistNode = doc.DocumentNode.SelectSingleNode("//*[@id='video-artist-name']");
+        var authorQuery = HtmlEntity.DeEntitize(artistNode?.InnerText?.Trim() ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(authorQuery))
+        {
+            authorQuery = DownloadNaming.InferAuthor(HtmlEntity.DeEntitize(titleNode?.InnerText ?? string.Empty));
+        }
+        details.AuthorQueryName = authorQuery.Trim();
+        details.AuthorName = ToDisplayText(details.AuthorQueryName);
+
         if (loadOptions.HasFlag(VideoDetailsLoadOptions.Cover))
         {
             var coverNode = doc.DocumentNode.SelectSingleNode("//*[@property='og:image']")
@@ -120,8 +131,9 @@ public sealed partial class HanimeApiClient
 
         if (loadOptions.HasFlag(VideoDetailsLoadOptions.Tags))
         {
+            // 保留站点原始标签作为检索词（如“無碼”）；仅在界面展示时转换为简体。
             details.Tags = doc.DocumentNode.SelectNodes("//*[contains(@class, 'single-video-tag')]//a[@href]")?
-                .Select(node => ToDisplayText(node.InnerText.Trim()).TrimStart('#'))
+                .Select(node => HtmlEntity.DeEntitize(node.InnerText.Trim()).TrimStart('#'))
                 .Where(text => !string.IsNullOrWhiteSpace(text))
                 .Distinct()
                 .ToList() ?? [];

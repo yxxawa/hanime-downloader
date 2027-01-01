@@ -198,6 +198,7 @@ public partial class MainWindow
             ApplyDownloadedFlags(folder);
         }
 
+        ApplyDownloadedFlags(_authorVideos);
         ApplyDownloadedFlags(_currentDetails?.RelatedVideos);
         UpdateCurrentDetailsDownloadedBadge();
     }
@@ -339,6 +340,7 @@ public partial class MainWindow
         ResultsList.SelectedItem = null;
         FavoritesList.SelectedItem = null;
         RelatedList.SelectedItem = null;
+        AuthorVideosList.SelectedItem = null;
         await LoadDetailsAsync(summary);
     }
 }

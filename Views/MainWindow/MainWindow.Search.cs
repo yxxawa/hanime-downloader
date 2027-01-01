@@ -72,6 +72,7 @@ public partial class MainWindow
                 ResultsList.SelectedItem = null;
                 FavoritesList.SelectedItem = null;
                 RelatedList.SelectedItem = null;
+                AuthorVideosList.SelectedItem = null;
                 await LoadDetailsAsync(summary);
                 return;
             }
@@ -194,6 +195,65 @@ public partial class MainWindow
     private string GetSearchKeyword()
     {
         return SearchBox.Text?.Trim() ?? string.Empty;
+    }
+
+    private async void QuickTagButton_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string tag })
+        {
+            await SearchByTagAsync(tag);
+        }
+    }
+
+    private async void DetailsTagButton_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string tag })
+        {
+            await SearchByTagAsync(tag);
+        }
+    }
+
+    /// <summary>顶部快捷标签和详情标签共用的直达入口：占位到搜索框，清除旧筛选并回到搜索结果子页。</summary>
+    private async Task SearchByTagAsync(string tag)
+    {
+        try
+        {
+            var keyword = tag?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(keyword))
+            {
+                return;
+            }
+
+            if (_isSearching)
+            {
+                StatusText.Text = "当前搜索尚未结束，请稍候再点击标签。";
+                return;
+            }
+
+            PrepareTagSearch(keyword);
+            await SearchAsync(1);
+        }
+        catch (Exception ex)
+        {
+            HandleUiActionError("search", "标签搜索失败", ex);
+        }
+    }
+
+    /// <summary>把点击标签转换为一次干净的全局关键词搜索，结果由 SearchAsync 写回搜索结果子页。</summary>
+    private void PrepareTagSearch(string keyword)
+    {
+        SearchBox.Text = keyword;
+        _currentSearchKeyword = keyword;
+        _searchFilters.Genre = string.Empty;
+        _searchFilters.Sort = string.Empty;
+        _searchFilters.Date = string.Empty;
+        _searchFilters.Duration = string.Empty;
+        _searchFilters.Tags = [];
+        _searchFilters.Broad = false;
+        UpdateFilterSummaryUi();
+        LeftTabControl.SelectedIndex = 0;
+        CloseSearchHistoryPopup();
+        StatusText.Text = $"正在按标签“{SimplifiedChineseConverter.ToSimplified(keyword)}”搜索...";
     }
 
     private async void FilterButton_OnClick(object sender, RoutedEventArgs e)
@@ -353,6 +413,8 @@ public partial class MainWindow
         _isSearching = true;
         SearchButton.IsEnabled = false;
         SetPageNavigationEnabled(false);
+        _preserveAuthorPageForCurrentLoad = false;
+        _keepAuthorPageOnNextDetailsLoad = false;
         ResetDetailsView("正在搜索，等待选择视频...");
         CancelPendingDetailsLoad();
 
@@ -387,6 +449,7 @@ public partial class MainWindow
             _searchResults = new ObservableCollection<VideoSummary>(searchPage.Results);
             ApplyDownloadedFlags(_searchResults);
             ResultsList.ItemsSource = _searchResults;
+            UpdateVideoSelectionUi();
             PrimeSearchResultThumbnails();
 
             _currentPage = searchPage.CurrentPage;

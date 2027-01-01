@@ -50,12 +50,38 @@ public partial class MainWindow
 
     private void ListBox_LostMouseCapture(object sender, MouseEventArgs e)
     {
+        if (sender is ListBox videoList && ReferenceEquals(videoList, _videoMarqueeList))
+        {
+            // CaptureMouse 从子 ListBoxItem 转移到列表时会冒泡一次子项的 LostMouseCapture；此时列表已经持有捕获，不能取消框选。
+            if (_isVideoMarqueeSelecting && videoList.IsMouseCaptured)
+            {
+                return;
+            }
+
+            FinishVideoMarqueeGesture(videoList);
+            return;
+        }
+
         ResetDragSelectionState(sender as ListBox);
     }
 
     private void ListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not ListBox listBox) return;
+
+        if (IsLeftVideoGridList(listBox))
+        {
+            if (e.OriginalSource is DependencyObject source &&
+                (IsVideoSelectBoxElement(source) || IsInsideScrollBar(source)))
+            {
+                return;
+            }
+
+            // 左栏视频网格允许从空白处或卡片上开始拖动，绘制矩形框选；普通单击仍交给 ListBox 默认多选逻辑。
+            BeginVideoMarqueeGesture(listBox, e);
+            return;
+        }
+
         var item = GetListBoxItemAt(listBox, e.GetPosition(listBox));
         if (item is null) return;
 
@@ -101,6 +127,15 @@ public partial class MainWindow
 
     private void ListBox_PreviewMouseMove(object sender, MouseEventArgs e)
     {
+        if (sender is ListBox videoList && ReferenceEquals(videoList, _videoMarqueeList))
+        {
+            if (UpdateVideoMarqueeGesture(videoList, e))
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (sender is ListBox queueList && ReferenceEquals(queueList, DownloadQueueList) && !_queueCtrlSelectMode)
         {
             if (e.LeftButton != MouseButtonState.Pressed || _isDownloadingQueue || _queueDragItems is null || _queueDragItems.Count == 0)
@@ -177,6 +212,17 @@ public partial class MainWindow
 
     private void ListBox_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (sender is ListBox videoList && ReferenceEquals(videoList, _videoMarqueeList))
+        {
+            var wasMarquee = _isVideoMarqueeSelecting;
+            FinishVideoMarqueeGesture(videoList);
+            if (wasMarquee)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (sender is ListBox listBox && ReferenceEquals(listBox, DownloadQueueList) && _queueCtrlSelectMode && !_isDragSelecting && _queueCtrlClickedItem is not null)
         {
             if (listBox.SelectedItems.Contains(_queueCtrlClickedItem))
@@ -210,6 +256,8 @@ public partial class MainWindow
             {
                 FavoritesList.SelectedItem = null;
                 HistoryList.SelectedItem = null;
+                RelatedList.SelectedItem = null;
+                AuthorVideosList.SelectedItem = null;
                 await LoadDetailsAsync(summary);
             }
         }
@@ -234,6 +282,7 @@ public partial class MainWindow
         ResultsList.SelectedItem = null;
         FavoritesList.SelectedItem = null;
         HistoryList.SelectedItem = null;
+        AuthorVideosList.SelectedItem = null;
     }
 
     private void RelatedList_OnMouseRightButtonUp(object sender, MouseButtonEventArgs e)
@@ -266,7 +315,7 @@ public partial class MainWindow
         if (videos.Count == 0) return;
 
         // 结果和收藏的单击会加载详情；只有尚未加载的单项才需要额外入口。
-        var needsDetails = ReferenceEquals(listBox, RelatedList) || (videos.Count == 1 && !_isLoadingDetails &&
+        var needsDetails = ReferenceEquals(listBox, RelatedList) || ReferenceEquals(listBox, AuthorVideosList) || (videos.Count == 1 && !_isLoadingDetails &&
             !string.Equals(_currentDetailsVideoId, videos[0].VideoId, StringComparison.OrdinalIgnoreCase));
         var menu = BuildVideoContextMenu(videos, isFavoriteList, showDetailsAction: needsDetails);
         ShowListContextMenu(menu, listBox);

@@ -1,4 +1,4 @@
-﻿using Hanime1Downloader.CSharp.Models;
+using Hanime1Downloader.CSharp.Models;
 using Hanime1Downloader.CSharp.Services;
 using Hanime1Downloader.CSharp.Views;
 using Microsoft.Win32;
@@ -99,6 +99,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     public Visibility ShowListCoversVisibility => _settings.ShowListCovers ? Visibility.Visible : Visibility.Collapsed;
     public bool LargeSearchResultCovers => _settings.LargeSearchResultCovers;
+    public int LeftVideoColumns => Math.Clamp(_settings.LeftVideoColumns, 2, 6);
 
     public MainWindow()
     {
@@ -118,6 +119,12 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _historyView?.Refresh();
         };
         _downloadQueueSaveTimer.Tick += DownloadQueueSaveTimer_OnTick;
+        _inlinePositionSaveTimer.Tick += (_, _) => _ = SaveInlinePlaybackPositionAsync();
+        InfoPanel.SizeChanged += (_, _) => UpdateInlineMediaStageSize();
+        DetailTopScrollViewer.SizeChanged += (_, _) => UpdateInlineMediaStageSize();
+        ResultsList.SelectionChanged += LeftVideoGridSelectionChanged;
+        RelatedList.SelectionChanged += LeftVideoGridSelectionChanged;
+        AuthorVideosList.SelectionChanged += LeftVideoGridSelectionChanged;
         InitializeCollections();
         Loaded += OnLoaded;
         Closing += OnClosing;
@@ -127,6 +134,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         Directory.CreateDirectory(AppDataDir);
         LoadSettings();
+        ApplySavedPaneRatios();
+        InitializeDensityControls();
         ApplySearchResultCoverLayout();
         AppThemeService.Apply(Application.Current, _settings.ThemeMode);
         if (_settings.PersistDownloadQueue)
@@ -134,6 +143,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             LoadDownloadQueue();
         }
         ResultsList.ItemsSource = _searchResults;
+        AuthorVideosList.ItemsSource = _authorVideos;
         DownloadQueueList.ItemsSource = _downloadQueue;
         PreviewCoverButton.IsEnabled = false;
         ApplyVideoDetailsVisibility();
@@ -142,6 +152,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         UpdateFilterSummaryUi();
         ResetQueueRunSummaryState();
         UpdateDownloadQueueControlUi();
+        UpdateAuthorVideosPagingUi();
     }
 
     /// <summary>
@@ -178,8 +189,9 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         if (_settings.WindowWidth is double w && w >= 800 && _settings.WindowHeight is double h && h >= 600)
         {
-            Width = w;
-            Height = h;
+            // 旧版可能保存过更矮/更窄的窗口；恢复时服从新布局的最小尺寸，保证全宽舞台下仍有可用的中间滚动区。
+            Width = Math.Max(w, MinWidth);
+            Height = Math.Max(h, MinHeight);
         }
 
         if (_settings.WindowState == WindowState.Maximized)
@@ -247,6 +259,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
         try
         {
+            PersistInlinePlaybackStateForClosing();
             SaveWindowBounds();
             SaveSettings();
         }
@@ -632,6 +645,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _settings.WindowWidth = loaded.WindowWidth is double ww && double.IsFinite(ww) && ww >= 800 ? ww : null;
             _settings.WindowHeight = loaded.WindowHeight is double wh && double.IsFinite(wh) && wh >= 600 ? wh : null;
             _settings.WindowState = loaded.WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+            _settings.WorkspaceLeftRatio = loaded.WorkspaceLeftRatio is >= 0.15 and <= 0.70
+                ? loaded.WorkspaceLeftRatio
+                : _settings.WorkspaceLeftRatio;
+            _settings.RightBottomRatio = loaded.RightBottomRatio is >= 0.05 and <= 0.55
+                ? loaded.RightBottomRatio
+                : _settings.RightBottomRatio;
+            _settings.LeftVideoColumns = loaded.LeftVideoColumns is >= 2 and <= 6
+                ? loaded.LeftVideoColumns
+                : _settings.LeftVideoColumns;
             _settings.IgnoredStartupUpdateVersion = string.IsNullOrWhiteSpace(loaded.IgnoredStartupUpdateVersion)
                 ? null
                 : loaded.IgnoredStartupUpdateVersion.Trim();
@@ -862,25 +884,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void ApplySearchResultCoverLayout()
     {
-        SearchResultsColumn.MinWidth = _settings.LargeSearchResultCovers ? 280 : 248;
+        // 搜索结果固定使用大封面卡片；旧版“大封面”开关仅保留用于兼容既有设置文件。
         OnPropertyChanged(nameof(LargeSearchResultCovers));
     }
 
     private void ApplyListCoverSettingChange(bool previousLargeSearchResultCovers)
     {
-        if (previousLargeSearchResultCovers != _settings.LargeSearchResultCovers)
-        {
-            ResetSearchResultCoverImages();
-        }
+        // 搜索结果、相关视频与作者作品始终显示封面卡片，不受收藏夹缩略图开关影响。
+        ResetSearchResultCoverImages();
+        PrimeSearchResultThumbnails();
+        PrimeCardThumbnails(GetCurrentRelatedVideos());
+        PrimeCardThumbnails(_authorVideos);
 
         if (!_settings.ShowListCovers)
         {
             return;
         }
 
-        PrimeSearchResultThumbnails();
         PrimeThumbnails(_favoriteFolders.Values.SelectMany(items => items));
-        PrimeThumbnails(GetCurrentRelatedVideos());
     }
 
     private void ResetSearchResultCoverImages()
@@ -906,17 +927,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private int GetSearchResultThumbnailDecodeWidth()
     {
-        return _settings.LargeSearchResultCovers ? 240 : 160;
+        return 420;
     }
 
     private void PrimeSearchResultThumbnails()
     {
-        PrimeThumbnails(_searchResults, useLargeSearchResultCover: true);
+        PrimeThumbnails(_searchResults, useLargeSearchResultCover: true, ignoreListCoverSetting: true);
     }
 
-    private async Task PrimeThumbnailAsync(VideoSummary summary, bool useLargeSearchResultCover = false)
+    private void PrimeCardThumbnails(IEnumerable<VideoSummary> items)
     {
-        if (!_settings.ShowListCovers || summary.CoverImage is not null || string.IsNullOrWhiteSpace(summary.CoverUrl))
+        PrimeThumbnails(items, useLargeSearchResultCover: true, ignoreListCoverSetting: true);
+    }
+
+    private async Task PrimeThumbnailAsync(VideoSummary summary, bool useLargeSearchResultCover = false, bool ignoreListCoverSetting = false)
+    {
+        if ((!_settings.ShowListCovers && !ignoreListCoverSetting) || summary.CoverImage is not null || string.IsNullOrWhiteSpace(summary.CoverUrl))
         {
             return;
         }
@@ -927,7 +953,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         var image = await ThumbnailCacheService.GetAsync(summary.CoverUrl, decodePixelWidth);
         var decodeWidthStillCurrent = !useLargeSearchResultCover ||
                                       decodePixelWidth == GetSearchResultThumbnailDecodeWidth();
-        if (image is null || !_settings.ShowListCovers || !decodeWidthStillCurrent)
+        if (image is null || (!_settings.ShowListCovers && !ignoreListCoverSetting) || !decodeWidthStillCurrent)
         {
             return;
         }
@@ -936,7 +962,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         {
             await Dispatcher.InvokeAsync(() =>
             {
-                if (_settings.ShowListCovers && decodeWidthStillCurrent)
+                if ((_settings.ShowListCovers || ignoreListCoverSetting) && decodeWidthStillCurrent)
                 {
                     summary.CoverImage = image;
                 }
@@ -944,15 +970,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
-        if (_settings.ShowListCovers && decodeWidthStillCurrent)
+        if ((_settings.ShowListCovers || ignoreListCoverSetting) && decodeWidthStillCurrent)
         {
             summary.CoverImage = image;
         }
     }
 
-    private void PrimeThumbnails(IEnumerable<VideoSummary> items, bool useLargeSearchResultCover = false)
+    private void PrimeThumbnails(IEnumerable<VideoSummary> items, bool useLargeSearchResultCover = false, bool ignoreListCoverSetting = false)
     {
-        if (!_settings.ShowListCovers)
+        if (!_settings.ShowListCovers && !ignoreListCoverSetting)
         {
             return;
         }
@@ -961,7 +987,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         // 并发由 ThumbnailCacheService 的 8 路信号量限制。
         foreach (var item in items)
         {
-            _ = PrimeThumbnailAsync(item, useLargeSearchResultCover);
+            _ = PrimeThumbnailAsync(item, useLargeSearchResultCover, ignoreListCoverSetting);
         }
     }
 

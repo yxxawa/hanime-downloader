@@ -7,6 +7,7 @@
     <Application.Resources>
         <BitmapImage x:Key="AppIconImage" UriSource="pack://application:,,,/Assets/app.ico"/>
         <converters:ComboBoxSelectedLabelConverter x:Key="ComboBoxSelectedLabelConverter"/>
+        <converters:AspectRatioHeightConverter x:Key="AspectRatioHeightConverter"/>
 
         <!-- High-DPI Ideal Subpixel Typography -->
         <Style TargetType="Window">
